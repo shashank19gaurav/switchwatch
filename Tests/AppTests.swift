@@ -597,6 +597,33 @@ private func testHeadlessArguments(_ t: AppTestRunner) {
     t.ok(Headless.run(["--diag", "extra"]) == 2, "--diag rejects extra arguments")
 }
 
+private func testPendingBindings(_ t: AppTestRunner) {
+    let mouse = DeskDevice(id: "bluetooth:112233445566", name: "Mouse", category: .pointer,
+                           vendorID: 13, productID: 14)
+    let otherMouse = DeskDevice(id: "bluetooth:aabbccddeeff", name: "Mouse", category: .pointer,
+                                vendorID: 13, productID: 14)
+    let webcam = DeskDevice(id: "usb:0011-0012-demo", name: "Webcam", category: .webcam,
+                            vendorID: 17, productID: 18)
+    let channel = DeviceControl(device: mouse, kind: .logitechChannel,
+                                choices: [DeviceChoice(value: 1, name: "Channel 1")], current: 2)
+    var config = Config(profiles: [SwitchProfile(system: "Example", steps: [
+        SwitchStep(deviceID: "display:DEMO001", kind: .displayInput, value: nil),
+        SwitchStep(deviceID: "pending:mouse", kind: .logitechChannel, value: 1),
+    ], expectedDepartures: ["pending:mouse", "pending:webcam"])],
+        alertPreferences: ["pending:mouse": true, "pending:webcam": true],
+        legacyPeripherals: PeripheralsConfig(mouse: PeripheralID(vendorID: 13, productID: 14),
+                                             webcam: PeripheralID(vendorID: 17, productID: 18)))
+    t.ok(!config.bindPendingDevices(in: [], controls: []), "absent devices stay unresolved")
+    t.ok(!config.bindPendingDevices(in: [mouse, otherMouse], controls: [channel]),
+         "two lookalikes cannot bind a staged target")
+    t.ok(!config.bindPendingDevices(in: [mouse], controls: []), "a mouse requires a discovered channel control")
+    t.ok(config.bindPendingDevices(in: [mouse, webcam], controls: [channel]), "unique supported devices bind")
+    t.equal(config.profiles.first?.steps.last?.deviceID, mouse.id, "writes use the exact mouse ID")
+    t.equal(config.profiles.first?.steps.first?.value, nil, "binding cannot guess the HDMI value")
+    t.equal(config.alertPreferences[webcam.id], true, "binding moves the webcam preference to the exact device")
+    t.ok(!config.bindPendingDevices(in: [mouse, webcam], controls: [channel]), "binding runs only once")
+}
+
 // MARK: - Suite entry point
 
 /// Returns 0 on success, or the number of failed checks. The headless test
@@ -604,6 +631,7 @@ private func testHeadlessArguments(_ t: AppTestRunner) {
 func runAppTests() throws -> Int {
     let t = AppTestRunner("App")
     try testConfig(t)
+    testPendingBindings(t)
     testExecutor(t)
     testReporting(t)
     testMonitor(t)

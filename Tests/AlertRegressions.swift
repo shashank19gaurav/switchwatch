@@ -35,6 +35,22 @@ func testAlertRegressions(_ t: AppTestRunner) {
         return found == id
     }
 
+    let display = DeskDevice(id: "display:DEMO001", name: "Test display", category: .display)
+    let scopedAlerts = [display.id: true, webcamID: true]
+    var scoped = MonitorEngine(timing: timing, start: base)
+    _ = scoped.scanSucceeded(all, alerts: scopedAlerts, scope: .peripherals, at: base)
+    _ = scoped.scanSucceeded(present(kbID, mouseID), alerts: scopedAlerts,
+                             scope: .peripherals, at: base.addingTimeInterval(1))
+    let whileDisplayPending = scoped.scanSucceeded(present(kbID, mouseID), alerts: scopedAlerts,
+                                                    scope: .peripherals, at: base.addingTimeInterval(4))
+    t.equal(whileDisplayPending, [.notifyMissing(webcamID, "Webcam")],
+            "peripheral alerts run while the first display scan is pending")
+    _ = scoped.scanSucceeded([display], alerts: scopedAlerts, scope: .displays, at: base.addingTimeInterval(5))
+    _ = scoped.scanSucceeded(present(kbID, mouseID), alerts: scopedAlerts,
+                             scope: .peripherals, at: base.addingTimeInterval(8))
+    t.ok(scoped.presentIDs.contains(display.id), "peripheral scans preserve a known display")
+    t.ok(!scoped.confirmedMissing.contains(display.id), "no display sample means no display absence")
+
     // A mouse absence observed before the command must never confirm
     // departure; the command always awaits, times out and rearms.
     var preCommand = MonitorEngine(timing: timing, start: base)

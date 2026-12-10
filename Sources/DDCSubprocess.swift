@@ -58,7 +58,7 @@ struct DDCService {
     func setInput(serial: String, input: UInt8) throws {
         let output: ProcessOutput
         do {
-            output = try run(["--ddc-set", serial, String(input)])
+            output = try run(["--hardware-ddc-set", serial, String(input)])
         } catch ProcessRunError.timedOut(let seconds) {
             throw DDCServiceError.unverified(
                 "DDC helper timed out after \(Int(seconds)) seconds; the write may have been sent.")
@@ -128,12 +128,6 @@ enum DDCChild {
                 print(String(decoding: try JSONEncoder().encode(displays), as: UTF8.self))
             case "--ddc-read" where arguments.count == 2 && validSerial(arguments[1]):
                 print(try DDC.readInput(serial: arguments[1]))
-            case "--ddc-set" where arguments.count == 3 && validSerial(arguments[1]):
-                guard let input = UInt8(arguments[2]), HandoffInput(rawValue: Int(input)) != nil else {
-                    return invalidUsage()
-                }
-                try DDC.setInput(serial: arguments[1], input: input)
-                print("verified")
             default:
                 return invalidUsage()
             }

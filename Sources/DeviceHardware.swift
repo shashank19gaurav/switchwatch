@@ -233,22 +233,29 @@ struct DeviceHardware: DeviceHardwareType, DeviceHardwareThrowing {
         Self.buildInventory(displays: [], registry: try sources.registry())
     }
 
-    func displays() -> [DeskDevice] {
-        let ddc = (try? sources.displays()) ?? []
-        let displays = Self.mergeDisplays(ddc: ddc, cg: sources.cgDisplays())
+    func displaySample() throws -> [DeskDevice] {
+        let identities = try sources.displays()
+        let displays = Self.mergeDisplays(ddc: identities, cg: sources.cgDisplays())
         return Self.buildInventory(displays: displays, registry: RegistrySnapshot())
+    }
+
+    func displays() -> [DeskDevice] {
+        if let sample = try? displaySample() { return sample }
+        return Self.buildInventory(displays: sources.cgDisplays(), registry: RegistrySnapshot())
     }
 
     /// Pairs each DDC identity with one CoreGraphics display by EDID numeric
     /// identity, so a single DDC panel cannot hide the other CG displays.
-    /// A match prefers vendor/model/serial; when serials are zero it accepts a
-    /// unique vendor/model on both sides. Order decides between identical
-    /// panels, which only affects labels, never write targets.
+    /// A vendor/model fallback requires one candidate on each side and
+    /// at least one missing serial.
     static func mergeDisplays(ddc: [DisplayIdentity], cg: [DisplayIdentity]) -> [DisplayIdentity] {
         var used = Set<Int>()
         var merged: [DisplayIdentity] = []
         for identity in ddc {
-            if let index = matchCGDisplay(identity, in: cg, excluding: used) {
+            let uniqueModel = ddc.filter {
+                $0.vendorID == identity.vendorID && $0.productID == identity.productID
+            }.count == 1
+            if let index = matchCGDisplay(identity, in: cg, excluding: used, allowModelFallback: uniqueModel) {
                 used.insert(index)
             }
             merged.append(identity)
@@ -262,24 +269,21 @@ struct DeviceHardware: DeviceHardwareType, DeviceHardwareThrowing {
     static func matchCGDisplay(
         _ identity: DisplayIdentity,
         in cg: [DisplayIdentity],
-        excluding used: Set<Int>
+        excluding used: Set<Int>,
+        allowModelFallback: Bool
     ) -> Int? {
         guard identity.vendorID != nil, identity.productID != nil else { return nil }
-        if let serial = identity.serialNumber, serial != 0 {
-            let matches = cg.indices.filter {
-                !used.contains($0)
-                    && cg[$0].vendorID == identity.vendorID
-                    && cg[$0].productID == identity.productID
-                    && cg[$0].serialNumber == serial
-            }
-            if matches.count == 1 { return matches[0] }
-        }
         let matches = cg.indices.filter {
-            !used.contains($0)
-                && cg[$0].vendorID == identity.vendorID
-                && cg[$0].productID == identity.productID
+            cg[$0].vendorID == identity.vendorID && cg[$0].productID == identity.productID
         }
-        return matches.count == 1 ? matches[0] : nil
+        let serial = identity.serialNumber ?? 0
+        if serial != 0 {
+            let exact = matches.filter { !used.contains($0) && cg[$0].serialNumber == serial }
+            if exact.count == 1 { return exact[0] }
+        }
+        guard allowModelFallback, matches.count == 1, let match = matches.first,
+              !used.contains(match), serial == 0 || (cg[match].serialNumber ?? 0) == 0 else { return nil }
+        return match
     }
 
     /// First-run migration only: resolves a legacy VID/PID to a stable ID when
@@ -711,7 +715,7 @@ struct DeviceHardware: DeviceHardwareType, DeviceHardwareThrowing {
                     deviceID: arguments[1], channelOneBased: channel)
                 print(outcome.rawValue)
             }
-        case "--ddc-displays", "--ddc-read", "--ddc-set":
+        case "--ddc-displays", "--ddc-read":
             return DDCChild.run(arguments)
         default:
             return nil

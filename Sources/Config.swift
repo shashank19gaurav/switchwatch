@@ -165,6 +165,36 @@ struct Config: Codable {
     func alertEnabled(for device: DeskDevice) -> Bool {
         alertPreferences[device.id] ?? device.category.defaultNotify
     }
+
+    mutating func bindPendingDevices(in connected: [DeskDevice], controls: [DeviceControl]) -> Bool {
+        var changed = false
+        for (role, fingerprint) in peripherals.byRole {
+            let placeholder = "pending:\(role.rawValue)"
+            let replacesStep = profiles.contains { $0.steps.contains { $0.deviceID == placeholder } }
+            guard alertPreferences[placeholder] != nil || replacesStep
+                    || profiles.contains(where: { $0.expectedDepartures.contains(placeholder) }),
+                  let id = DeviceHardware.uniqueDeviceID(vendorID: fingerprint.vendorID,
+                                                         productID: fingerprint.productID, in: connected),
+                  !id.hasSuffix("-unknown"), !id.hasPrefix("bluetooth:model-") else { continue }
+            if replacesStep {
+                let channels = controls.filter { $0.device.id == id && $0.kind == .logitechChannel }
+                guard role == .mouse, channels.count == 1, DeviceIdentifier.isWritableHIDID(id) else { continue }
+            }
+            for index in profiles.indices {
+                profiles[index].steps = profiles[index].steps.map { step in
+                    step.deviceID == placeholder ? SwitchStep(deviceID: id, kind: step.kind, value: step.value) : step
+                }
+                profiles[index].expectedDepartures = profiles[index].expectedDepartures.map {
+                    $0 == placeholder ? id : $0
+                }
+            }
+            if let enabled = alertPreferences.removeValue(forKey: placeholder), alertPreferences[id] == nil {
+                alertPreferences[id] = enabled
+            }
+            changed = true
+        }
+        return changed
+    }
 }
 
 // Synthesized decode requires `expectedDepartures` even though the model

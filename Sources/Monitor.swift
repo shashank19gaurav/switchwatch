@@ -329,11 +329,21 @@ struct MonitorEngine {
         return advancePhase()
     }
 
-    /// `sample` is one complete inventory. `alerts` resolves each device's
-    /// switch for this sample. `startedAt` tags when the registry was read.
+    enum SampleScope {
+        case all, peripherals, displays
+
+        func includes(_ id: String, category: DeviceCategory?) -> Bool {
+            if self == .all { return true }
+            let isDisplay = category == .display || id.hasPrefix(DeviceIdentifier.displayPrefix)
+                || id.hasPrefix(DeviceIdentifier.displayFallbackPrefix)
+            return self == .displays ? isDisplay : !isDisplay
+        }
+    }
+
     mutating func scanSucceeded(
         _ sample: [DeskDevice],
         alerts: [String: Bool],
+        scope: SampleScope = .all,
         startedAt: Date? = nil,
         at date: Date
     ) -> [MonitorEffect] {
@@ -348,6 +358,10 @@ struct MonitorEngine {
             if fresh[device.id] == nil { fresh[device.id] = device }
         }
         let previousPresent = presentIDs
+        let savedIDs = alerts.keys.filter { !$0.hasPrefix("pending:") }
+        let knownIDs = Set(devices.keys).union(savedIDs).union(presentIDs)
+        let observedIDs = Set(knownIDs.filter { scope.includes($0, category: devices[$0]?.category) })
+            .union(fresh.keys)
         let currentIDs = Set(fresh.keys)
 
         for (id, device) in fresh {
@@ -364,18 +378,14 @@ struct MonitorEngine {
                 presentSince[id] = nil
             }
         }
-        // The tracked universe is every known device plus every device the
-        // caller resolved an alert switch for. A device absent from the
-        // very first sample still gets an absence clock.
-        let universe = Set(devices.keys).union(alerts.keys).union(presentIDs)
-        for id in universe.subtracting(currentIDs) {
+        for id in observedIDs.subtracting(currentIDs) {
             if let enabled = alerts[id] { alertsEnabled[id] = enabled }
             presentSince[id] = nil
             if absentSince[id] == nil { absentSince[id] = date }
         }
-        presentIDs = currentIDs
+        presentIDs = presentIDs.subtracting(observedIDs).union(currentIDs)
 
-        trackExpectedReturns(previousPresent: previousPresent, at: date)
+        trackExpectedReturns(previousPresent: previousPresent, observedIDs: observedIDs, at: date)
 
         // Departure is confirmed only by a successful scan sampled after
         // the command returned and within the bounded waiting window; a
@@ -384,7 +394,7 @@ struct MonitorEngine {
            let watchedFrom = departureWatchedFrom,
            sampledAt > watchedFrom,
            sampledAt <= until,
-           watchedPointers.contains(where: { !presentIDs.contains($0) }) {
+           watchedPointers.contains(where: { observedIDs.contains($0) && !presentIDs.contains($0) }) {
             enterAway(at: date)
         }
 
@@ -393,7 +403,7 @@ struct MonitorEngine {
         // Grace ends only on a sample taken after a returning candidate's
         // deadline with that candidate present in the sample itself.
         if case .away = phase,
-           graceDeadlines.contains(where: { sampledAt >= $0.value && presentIDs.contains($0.key) }) {
+           graceDeadlines.contains(where: { sampledAt >= $0.value && currentIDs.contains($0.key) }) {
             graceDeadlines = [:]
             expectedDepartures = []
             phase = .onMac
@@ -406,7 +416,7 @@ struct MonitorEngine {
         if case .starting = phase {
             // Grace: no alerts yet.
         } else {
-            effects.append(contentsOf: evaluateAlerts())
+            effects.append(contentsOf: evaluateAlerts(observedIDs: observedIDs))
         }
         return effects
     }
@@ -432,8 +442,8 @@ struct MonitorEngine {
         return category == .keyboard || category == .pointer
     }
 
-    private mutating func trackExpectedReturns(previousPresent: Set<String>, at date: Date) {
-        for id in expectedDepartures where isInputDevice(id) {
+    private mutating func trackExpectedReturns(previousPresent: Set<String>, observedIDs: Set<String>, at date: Date) {
+        for id in expectedDepartures.intersection(observedIDs) where isInputDevice(id) {
             let isPresent = presentIDs.contains(id)
             let wasPresent = previousPresent.contains(id)
             switch phase {
@@ -501,10 +511,9 @@ struct MonitorEngine {
         return []
     }
 
-    private mutating func evaluateAlerts() -> [MonitorEffect] {
-        guard scanError == nil else { return [] }
+    private mutating func evaluateAlerts(observedIDs: Set<String>) -> [MonitorEffect] {
         var effects: [MonitorEffect] = []
-        for id in absentSince.keys.sorted() {
+        for id in observedIDs.sorted() {
             guard let since = absentSince[id],
                   now.timeIntervalSince(since) >= timing.absenceConfirm,
                   alertsEnabled[id] == true,

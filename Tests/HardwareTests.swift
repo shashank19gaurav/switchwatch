@@ -400,6 +400,12 @@ private func testDisplayMerging(_ t: inout TestReporter) {
     t.ok(merged.contains { $0.fallback == "cg-2" && $0.builtin },
          "the unmatched built-in display is retained")
 
+    let conflictingCG = identity(
+        name: "Another display", fallback: "cg-conflict",
+        vendorID: 4268, productID: 4660, serialNumber: 999)
+    t.equal(DeviceHardware.mergeDisplays(ddc: [ddc], cg: [conflictingCG]).count, 2,
+            "conflicting nonzero serials keep both displays")
+
     let zeroSerialDDC = identity(
         serial: "M2", name: "Right", fallback: "reg-2",
         vendorID: 4268, productID: 4661, serialNumber: 0)
@@ -732,10 +738,8 @@ private func testChildArguments(_ t: inout TestReporter) {
             "a channel above the byte range is usage")
     t.equal(DeviceHardware.child(["--hardware-hidpp-set", "bad\nid", "1"]), 2,
             "a malformed HID++ ID is usage")
-    t.equal(DeviceHardware.child(["--ddc-set", "M1", "0"]), 2,
-            "the legacy DDC child still validates its input")
-    t.equal(DeviceHardware.child(["--ddc-set", " M1", "27"]), 2,
-            "the legacy DDC child still rejects a padded serial")
+    t.equal(DeviceHardware.child(["--ddc-set", "M1", "0"]), nil,
+            "the retired narrow Set flag is not routed")
 }
 
 // MARK: - Subprocess services
@@ -778,6 +782,13 @@ private func testServices(_ t: inout TestReporter) throws {
     t.equal(probes.first?.current, 0x111B, "the raw VCP word survives the child")
     t.equal(ddcRunner.invocations.last?.1, ["--hardware-controls"],
             "the control probe flag is used")
+
+    ddcRunner.output = ProcessOutput(status: 0, stdout: "verified\n", stderr: "")
+    let firstSet = ddcRunner.invocations.count
+    for input: UInt8 in [15, 16, 19] { try ddc.setInput(serial: "M1", input: input) }
+    t.equal(ddcRunner.invocations.dropFirst(firstSet).map { $0.1 },
+            [15, 16, 19].map { ["--hardware-ddc-set", "M1", String($0)] },
+            "generic input choices route once through the generic Set child")
 
     ddcRunner.error = ProcessRunError.timedOut(15)
     do {

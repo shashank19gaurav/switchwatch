@@ -17,7 +17,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
     private var scanInFlight = false
     private var scanGeneration = 0
     private var displayScanInFlight = false
-    private var cachedDisplays: [DeskDevice] = []
     private var busy = false
 
     private var config: Config?
@@ -26,6 +25,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
     private var lastReport: HandoffReport?
     private var lastReportTitle: String?
     private var cachedControls: [DeviceControl] = []
+    private var latestPeripherals: [DeskDevice] = []
     private var controlsInFlight = false
     private var controlsGeneration = 0
 
@@ -127,10 +127,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
         if !displayScanInFlight {
             displayScanInFlight = true
             displayQueue.async {
-                let displays = self.hardware.displays()
+                let sampledAt = Date()
+                let displays = try? self.hardware.displaySample()
                 DispatchQueue.main.async {
-                    self.cachedDisplays = displays
                     self.displayScanInFlight = false
+                    guard let displays else { return }
+                    let prefs = self.config?.alertPreferences ?? [:]
+                    self.updateEngine {
+                        $0.scanSucceeded(displays, alerts: prefs, scope: .displays, startedAt: sampledAt, at: Date())
+                    }
                 }
             }
         }
@@ -152,13 +157,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
                 let now = Date()
                 switch result {
                 case .success(let devices):
+                    self.latestPeripherals = devices
+                    self.bindPendingDevices()
                     // Pass the stored preferences verbatim; the engine
                     // resolves category defaults itself. Resolving here
                     // would drop preferences for absent devices and could
                     // overwrite a toggle changed while the scan ran.
                     let currentPrefs = self.config?.alertPreferences ?? prefs
                     self.updateEngine {
-                        $0.scanSucceeded(devices + self.cachedDisplays, alerts: currentPrefs, startedAt: sampledAt, at: now)
+                        $0.scanSucceeded(devices, alerts: currentPrefs, scope: .peripherals, startedAt: sampledAt, at: now)
                     }
                 case .failure(let error):
                     self.updateEngine { $0.scanFailed(AppText.describe(error), at: now) }
@@ -177,8 +184,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
                 guard generation == self.controlsGeneration else { return }
                 self.controlsInFlight = false
                 self.cachedControls = controls
+                self.bindPendingDevices()
                 self.refreshUI()
             }
+        }
+    }
+
+    private func bindPendingDevices() {
+        guard !busy, configError == nil, var updated = config,
+              updated.bindPendingDevices(in: latestPeripherals, controls: cachedControls) else { return }
+        do {
+            try ConfigLoader.save(updated)
+            config = updated
+        } catch {
+            configError = AppText.describe(error)
         }
     }
 
