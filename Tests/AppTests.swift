@@ -639,6 +639,24 @@ private func testFirstProfile(_ t: AppTestRunner) throws {
     let saved = try ConfigLoader.load(from: url)
     t.equal(saved.profiles.count, 1, "the first profile is saved once")
     t.equal(saved.profiles.first?.steps, [step], "the first profile keeps its selected step")
+    let id = config.profiles[0].id
+    t.ok(SettingsWindowController.storeDraft(id: id, name: "Edited profile", steps: [step],
+                                             expectedDepartures: [], in: &config.profiles),
+         "New Profile stages the current edit")
+    let newID = UUID()
+    t.ok(SettingsWindowController.storeDraft(id: newID, name: "", steps: [],
+                                             expectedDepartures: [], in: &config.profiles),
+         "an untouched new draft allows staged profiles to save")
+    try ConfigLoader.save(config, to: url)
+    let edited = try ConfigLoader.load(from: url)
+    t.equal(edited.profiles.map(\.system), ["Edited profile"], "saving a blank draft preserves staged edits")
+    t.ok(!SettingsWindowController.storeDraft(id: newID, name: "", steps: [step],
+                                              expectedDepartures: [], in: &config.profiles),
+         "a partially filled draft must be named")
+    t.ok(!SettingsWindowController.storeDraft(id: id, name: "", steps: [],
+                                              expectedDepartures: [], in: &config.profiles),
+         "clearing an existing profile name is not a blank new draft")
+    t.equal(config.profiles, edited.profiles, "invalid drafts leave saved profiles intact")
 }
 
 // MARK: - Suite entry point

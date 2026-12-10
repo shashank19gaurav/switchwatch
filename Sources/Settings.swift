@@ -267,7 +267,10 @@ final class SettingsWindowController: NSObject {
     }
 
     @objc private func profileSelected(_ sender: NSPopUpButton) {
-        commitCurrent()
+        guard commitCurrent() else {
+            sender.select(sender.itemArray.first { ($0.representedObject as? UUID) == editingProfileID })
+            return
+        }
         guard let id = sender.selectedItem?.representedObject as? UUID,
               let profile = profiles.first(where: { $0.id == id }) else {
             loadBlank()
@@ -318,7 +321,7 @@ final class SettingsWindowController: NSObject {
     }
 
     @objc private func newProfile(_ sender: NSButton) {
-        commitCurrent()
+        guard commitCurrent() else { return }
         loadBlank()
     }
 
@@ -334,19 +337,28 @@ final class SettingsWindowController: NSObject {
         window?.close()
     }
 
-    @discardableResult
     private func commitCurrent() -> Bool {
-        Self.storeDraft(id: editingProfileID, name: nameField.stringValue, steps: stepsForEditing,
-                        expectedDepartures: expectedForEditing, in: &profiles)
+        guard Self.storeDraft(id: editingProfileID, name: nameField.stringValue, steps: stepsForEditing,
+                              expectedDepartures: expectedForEditing, in: &profiles) else {
+            let alert = NSAlert()
+            alert.messageText = "Name this profile before saving or changing drafts."
+            alert.runModal()
+            window?.makeFirstResponder(nameField)
+            return false
+        }
+        return true
     }
 
     @discardableResult
     static func storeDraft(id: UUID, name: String, steps: [SwitchStep], expectedDepartures: [String],
                            in profiles: inout [SwitchProfile]) -> Bool {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty else { return false }
+        let existing = profiles.firstIndex { $0.id == id }
+        if name.isEmpty {
+            return existing == nil && steps.isEmpty && expectedDepartures.isEmpty
+        }
         let profile = SwitchProfile(id: id, system: name, steps: steps, expectedDepartures: expectedDepartures)
-        if let index = profiles.firstIndex(where: { $0.id == id }) {
+        if let index = existing {
             profiles[index] = profile
         } else {
             profiles.append(profile)
