@@ -22,7 +22,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
     private var lastReportTitle: String?
 
     private var notificationStatus: UNAuthorizationStatus = .notDetermined
-    private var notificationsDeliverable = false
     private weak var notificationsItem: NSMenuItem?
     private var loginError: String?
 
@@ -102,12 +101,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
     /// command queue, so it keeps observing devices while a handoff runs.
     private func poll() {
         guard config != nil, engine != nil else { return }
-        // Do not advance deadlines while a scan is in flight: its result may
-        // still confirm departure with a sample taken inside the window, and
-        // rearming first would discard that evidence.
-        if !scanInFlight {
-            updateEngine { $0.tick(at: Date()) }
-        }
+        updateEngine { $0.tick(at: Date()) }
         guard !scanInFlight else { return }
         guard let expected = config?.peripherals.byRole else { return }
         scanInFlight = true
@@ -237,13 +231,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
                 default:
                     deliverable = false
                 }
-                // Alerts emitted while authorization was unavailable were
-                // never delivered; let the next successful scan repeat them
-                // for devices still missing on the Mac.
-                if deliverable && !self.notificationsDeliverable {
-                    self.updateEngine { $0.rearmMissingAlerts() }
-                }
-                self.notificationsDeliverable = deliverable
+                self.engine?.notificationsAuthorized = deliverable
                 self.notificationStatus = settings.authorizationStatus
                 if let item = self.notificationsItem {
                     self.configureNotificationsItem(item)
@@ -269,9 +257,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
                 let detail = name == roleTitle
                     ? "\(roleTitle) is missing on this Mac."
                     : "\(roleTitle) (\(name)) is missing on this Mac."
+                guard let attempt = engine?.alertAttempt(for: role) else { continue }
                 post(
                     title: "Device missing",
-                    body: detail + " If you switched computers, choose Resume Monitoring when you return.")
+                    body: detail + " If you switched computers, choose Resume Monitoring when you return.",
+                    completion: { [weak self] error in
+                        guard let error = error as? UNError, error.code == .notificationsNotAllowed else { return }
+                        DispatchQueue.main.async { [weak self] in
+                            self?.engine?.notificationDenied(for: role, attempt: attempt)
+                            self?.refreshNotificationStatus()
+                        }
+                    })
             case .notifyUnconfirmedHandoff:
                 let timeout = engine?.timing.departureTimeout ?? 12
                 if let report = lastReport {
@@ -286,7 +282,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
         }
     }
 
-    private func post(title: String, body: String) {
+    private func post(title: String, body: String, completion: ((Error?) -> Void)? = nil) {
         // Submit every alert: the cached authorization may be stale after a
         // System Settings change, and the notification center decides delivery.
         let content = UNMutableNotificationContent()
@@ -297,7 +293,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
             identifier: UUID().uuidString,
             content: content,
             trigger: nil)
-        UNUserNotificationCenter.current().add(request, withCompletionHandler: nil)
+        UNUserNotificationCenter.current().add(request, withCompletionHandler: completion)
     }
 
     // MARK: - Login item

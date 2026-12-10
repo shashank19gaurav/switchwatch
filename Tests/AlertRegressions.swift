@@ -39,10 +39,10 @@ func testAlertRegressions(_ t: AppTestRunner) {
             [.notifyUnconfirmedHandoff],
             "the deadline reports an unconfirmed handoff")
     t.equal(preCommand.phase, .onMac, "the deadline rearms instead of using old presence")
-    let rearmEffects = preCommand.scanSucceeded(
-        names(.keyboard, .webcam), at: base.addingTimeInterval(15.1))
-    t.equal(rearmEffects.filter { isAlert($0, .mouse) }.count, 1,
-            "after rearming, the still-missing mouse alerts")
+    let late = preCommand.scanSucceeded(
+        names(.keyboard, .webcam), startedAt: base.addingTimeInterval(2.5), at: base.addingTimeInterval(15.05))
+    t.equal(preCommand.phase, .onMac, "an in-flight scan delivered after the timer cannot enter away")
+    t.equal(late.filter { isAlert($0, .mouse) }.count, 1, "monitoring alerts for the still-missing mouse")
 
     // A failed scan supplies no departure evidence.
     var failedScan = MonitorEngine(roles: roles, timing: timing, start: base)
@@ -177,6 +177,20 @@ func testAlertRegressions(_ t: AppTestRunner) {
     t.equal(mouseReturn.phase, .away(graceUntil: base.addingTimeInterval(8)),
             "a mouse return after the handoff arms the grace")
 
+    // A mouse that woke between polls can pass HID++ preflight while its
+    // last presence sample is still absent.
+    var mouseWoke = MonitorEngine(roles: roles, timing: timing, start: base)
+    _ = mouseWoke.scanSucceeded(names(.keyboard, .mouse, .webcam), at: base)
+    _ = mouseWoke.scanSucceeded(names(.keyboard, .webcam), at: base.addingTimeInterval(1))
+    _ = mouseWoke.beginSwitch(at: base.addingTimeInterval(1.2))
+    _ = mouseWoke.switchSucceeded(at: base.addingTimeInterval(1.5))
+    _ = mouseWoke.scanSucceeded(names(.keyboard), at: base.addingTimeInterval(2))
+    t.equal(mouseWoke.phase, .away(graceUntil: nil), "fresh absence confirms a mouse missed by the last poll")
+    _ = mouseWoke.scanSucceeded(names(.keyboard, .mouse), at: base.addingTimeInterval(10))
+    let wokeEffects = mouseWoke.scanSucceeded(names(.keyboard, .mouse), at: base.addingTimeInterval(14))
+    t.equal(mouseWoke.phase, .onMac, "the confirmed mouse can rearm despite the old absence")
+    t.equal(wokeEffects.filter { isAlert($0, .webcam) }.count, 1, "the missing webcam alerts once on return")
+
     // A return from an absence that began before the handoff is not a
     // handoff candidate.
     var preAbsent = MonitorEngine(roles: roles, timing: timing, start: base)
@@ -232,7 +246,7 @@ func testAlertRegressions(_ t: AppTestRunner) {
     _ = awayReset.scanSucceeded(names(.keyboard, .mouse, .webcam), at: base)
     _ = awayReset.scanSucceeded(names(.keyboard, .mouse), at: base.addingTimeInterval(1))
     _ = awayReset.scanSucceeded(names(.keyboard, .mouse), at: base.addingTimeInterval(3.1))
-    t.ok(awayReset.alerted.contains(.webcam), "the webcam alerts before the handoff")
+    t.ok(awayReset.alertAttempt(for: .webcam) != nil, "the webcam alerts before the handoff")
     _ = awayReset.beginSwitch(at: base.addingTimeInterval(4))
     _ = awayReset.switchSucceeded(at: base.addingTimeInterval(5))
     _ = awayReset.scanSucceeded(names(.keyboard), at: base.addingTimeInterval(6))
@@ -254,18 +268,29 @@ func testAlertRegressions(_ t: AppTestRunner) {
         names(.keyboard, .mouse), at: base.addingTimeInterval(3.1))
     t.equal(firstMissing.filter { isAlert($0, .webcam) }.count, 1,
             "the webcam alert fires while notifications are unavailable")
-    _ = permission.scanSucceeded(names(.keyboard, .mouse), at: base.addingTimeInterval(4))
-    _ = permission.rearmMissingAlerts()
-    let replayed = permission.scanSucceeded(names(.keyboard, .mouse), at: base.addingTimeInterval(5))
-    t.equal(replayed.filter { isAlert($0, .webcam) }.count, 1,
-            "granting notifications replays the still-missing alert once")
+    let attempt = permission.alertAttempt(for: .webcam)!
+    permission.notificationsAuthorized = true
+    t.ok(permission.scanSucceeded(names(.keyboard, .mouse), at: base.addingTimeInterval(4)).isEmpty,
+         "refreshing authorization never resubmits an accepted or in-flight alert")
+    permission.notificationDenied(for: .webcam, attempt: attempt)
+    t.ok(permission.scanSucceeded(names(.keyboard, .mouse), at: base.addingTimeInterval(4.1)).isEmpty,
+         "a denied attempt waits for refreshed authorization")
+
+    _ = permission.beginSwitch(at: base.addingTimeInterval(4.2))
+    permission.notificationsAuthorized = true
+    _ = permission.switchFailed(at: base.addingTimeInterval(5))
     t.ok(permission.scanSucceeded(names(.keyboard, .mouse), at: base.addingTimeInterval(6)).isEmpty,
-         "the replayed alert does not duplicate")
-    _ = permission.scanSucceeded(names(.keyboard, .mouse, .webcam), at: base.addingTimeInterval(7))
-    _ = permission.scanSucceeded(names(.keyboard, .mouse, .webcam), at: base.addingTimeInterval(9.1))
-    _ = permission.rearmMissingAlerts()
-    t.ok(permission.scanSucceeded(names(.keyboard, .mouse, .webcam), at: base.addingTimeInterval(10)).isEmpty,
-         "rearming never replays a recovered device")
+         "a permission grant during handoff does not alert before monitoring resumes")
+    let replayed = permission.scanSucceeded(names(.keyboard, .mouse), at: base.addingTimeInterval(8))
+    t.equal(replayed.filter { isAlert($0, .webcam) }.count, 1,
+            "a grant during a failed handoff retries a denied alert once")
+    permission.notificationDenied(for: .webcam, attempt: attempt)
+    t.ok(permission.scanSucceeded(names(.keyboard, .mouse), at: base.addingTimeInterval(9)).isEmpty,
+         "a stale denial from an earlier attempt cannot replay the retried alert")
+    _ = permission.scanSucceeded(names(.keyboard, .mouse, .webcam), at: base.addingTimeInterval(10))
+    _ = permission.scanSucceeded(names(.keyboard, .mouse, .webcam), at: base.addingTimeInterval(12.1))
+    t.ok(permission.scanSucceeded(names(.keyboard, .mouse, .webcam), at: base.addingTimeInterval(13)).isEmpty,
+         "authorization does not replay a recovered device")
 
     var awayRearm = MonitorEngine(roles: roles, timing: timing, start: base)
     _ = awayRearm.scanSucceeded(names(.keyboard, .mouse, .webcam), at: base)
@@ -273,7 +298,8 @@ func testAlertRegressions(_ t: AppTestRunner) {
     _ = awayRearm.switchSucceeded(at: base.addingTimeInterval(2))
     _ = awayRearm.scanSucceeded(names(.keyboard, .webcam), at: base.addingTimeInterval(3))
     t.equal(awayRearm.phase, .away(graceUntil: nil), "the departure is confirmed")
-    _ = awayRearm.rearmMissingAlerts()
-    t.equal(awayRearm.phase, .away(graceUntil: nil),
-            "rearming while away never replays missing alerts")
+    awayRearm.notificationsAuthorized = true
+    t.ok(awayRearm.scanSucceeded(names(.keyboard, .webcam), at: base.addingTimeInterval(4)).isEmpty,
+         "a grant while away never replays missing alerts")
+    t.equal(awayRearm.phase, .away(graceUntil: nil), "a grant does not end away suppression")
 }

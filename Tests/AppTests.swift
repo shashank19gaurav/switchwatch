@@ -90,6 +90,14 @@ private func testConfig(_ t: AppTestRunner) throws {
     }
 
     do {
+        let nulSerial = try decodeConfig(validJSON.replacingOccurrences(of: "LEFT123", with: #"LEFT\u0000123"#))
+        try ConfigLoader.validate(nulSerial)
+        t.ok(false, "serial with an embedded NUL accepted")
+    } catch let issue as ConfigIssue {
+        t.equal(issue, .serialContainsNUL(.monitor1), "config rejects a serial with an embedded NUL")
+    }
+
+    do {
         let badInput = try decodeConfig(validJSON.replacingOccurrences(
             of: "\"macInput\": 27",
             with: "\"macInput\": 99"))
@@ -792,6 +800,15 @@ private func testDDCTimeoutStopsHandoff(_ t: AppTestRunner) {
     t.equal(fake.mouseSwitches, 0, "an unverified reply never starts the mouse switch")
     t.equal(DDCChild.run(["--ddc-set", "M2-SERIAL", "0"]), 2, "the child rejects an unsupported input")
     t.equal(DDCChild.run(["--ddc-set", " M2-SERIAL", "27"]), 2, "the child rejects a padded serial")
+    let invocationCount = runner.invocations.count
+    do {
+        try service.setInput(serial: "M2\0SERIAL", input: 27)
+        t.ok(false, "an embedded NUL passed the subprocess boundary")
+    } catch DDCError.invalidSerial {
+        t.equal(runner.invocations.count, invocationCount, "an embedded NUL never starts a subprocess")
+    } catch {
+        t.ok(false, "embedded NUL threw unexpected \(error)")
+    }
 }
 
 // MARK: - Headless argument tests

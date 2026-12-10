@@ -56,7 +56,8 @@ struct DDCService {
     }
 
     private func run(_ arguments: [String]) throws -> ProcessOutput {
-        try runner.run(executable: executable, arguments: arguments, timeout: Self.timeout)
+        guard !arguments.contains(where: { $0.utf8.contains(0) }) else { throw DDCError.invalidSerial }
+        return try runner.run(executable: executable, arguments: arguments, timeout: Self.timeout)
     }
 }
 

@@ -96,7 +96,24 @@ struct MonitorEngine {
     private(set) var lastNames: [PeripheralRole: String] = [:]
     private(set) var absentSince: [PeripheralRole: Date] = [:]
     private(set) var presentSince: [PeripheralRole: Date] = [:]
-    private(set) var alerted: Set<PeripheralRole> = []
+    private enum AlertDelivery {
+        case submitted(UUID)
+        case denied
+    }
+
+    private var alertDelivery: [PeripheralRole: AlertDelivery] = [:]
+    var notificationsAuthorized = false
+
+    func alertAttempt(for role: PeripheralRole) -> UUID? {
+        guard case .submitted(let id) = alertDelivery[role] else { return nil }
+        return id
+    }
+
+    mutating func notificationDenied(for role: PeripheralRole, attempt: UUID) {
+        guard alertAttempt(for: role) == attempt else { return }
+        alertDelivery[role] = .denied
+        notificationsAuthorized = false
+    }
 
     /// Time the mouse command returned. Only a successful scan sampled after
     /// this instant can confirm departure; older presence is not evidence.
@@ -235,7 +252,7 @@ struct MonitorEngine {
                 // the alert.
                 if let since = presentSince[role],
                    date.timeIntervalSince(since) >= timing.absenceConfirm {
-                    alerted.remove(role)
+                    alertDelivery[role] = nil
                     presentSince[role] = nil
                 }
             } else {
@@ -279,17 +296,6 @@ struct MonitorEngine {
         now = date
         scanError = message
         return advancePhase()
-    }
-
-    /// A permission change can leave earlier missing alerts undelivered. Let
-    /// the next successful scan repeat them for devices still absent on the
-    /// Mac; recovered devices and the away state are never replayed.
-    mutating func rearmMissingAlerts() -> [MonitorEffect] {
-        guard case .onMac = phase else { return [] }
-        for role in roles where absentSince[role] != nil {
-            alerted.remove(role)
-        }
-        return []
     }
 
     private func isHandoffReturn(_ role: PeripheralRole) -> Bool {
@@ -346,6 +352,7 @@ struct MonitorEngine {
     }
 
     private mutating func enterAway(at date: Date) {
+        absentDuringHandoff.insert(.mouse)
         let candidates = returnedDuringHandoff
         returnedDuringHandoff = []
         absentBeforeHandoff = []
@@ -353,7 +360,7 @@ struct MonitorEngine {
         // A confirmed departure starts a fresh alert cycle: a device already
         // alerted before leaving (for example the webcam) alerts again if it
         // is still missing when monitoring resumes.
-        alerted.removeAll()
+        alertDelivery.removeAll()
         guard !candidates.isEmpty else {
             graceDeadlines = [:]
             phase = .away(graceUntil: nil)
@@ -386,10 +393,15 @@ struct MonitorEngine {
     private mutating func evaluateAlerts() -> [MonitorEffect] {
         guard scanError == nil else { return [] }
         var effects: [MonitorEffect] = []
-        for role in roles where !alerted.contains(role) {
+        for role in roles {
             guard let since = absentSince[role],
                   now.timeIntervalSince(since) >= timing.absenceConfirm else { continue }
-            alerted.insert(role)
+            switch alertDelivery[role] {
+            case .submitted: continue
+            case .denied where !notificationsAuthorized: continue
+            default: break
+            }
+            alertDelivery[role] = .submitted(UUID())
             effects.append(.notifyMissing(role, lastNames[role] ?? AppText.roleTitle(role)))
         }
         return effects

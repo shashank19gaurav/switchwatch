@@ -160,6 +160,7 @@ enum ConfigIssue: Error, Equatable, CustomStringConvertible {
     case duplicateSerial(String)
     case emptySerial(DisplayRole)
     case paddedSerial(DisplayRole)
+    case serialContainsNUL(DisplayRole)
     case emptyDisplayName(DisplayRole)
     case invalidMacInput(DisplayRole, Int)
     case invalidWindowsInput(DisplayRole, Int)
@@ -184,6 +185,8 @@ enum ConfigIssue: Error, Equatable, CustomStringConvertible {
             return "\(role.rawValue).serial is empty."
         case .paddedSerial(let role):
             return "\(role.rawValue).serial has leading or trailing whitespace; use the exact EDID serial."
+        case .serialContainsNUL(let role):
+            return "\(role.rawValue).serial contains a NUL byte; use the exact EDID serial."
         case .emptyDisplayName(let role):
             return "\(role.rawValue).name is empty."
         case .invalidMacInput(let role, let value):
@@ -252,6 +255,9 @@ enum ConfigLoader {
             // can never resolve to the same physical display.
             guard serial == display.serial else {
                 throw ConfigIssue.paddedSerial(display.role)
+            }
+            guard !serial.utf8.contains(0) else {
+                throw ConfigIssue.serialContainsNUL(display.role)
             }
             if !serials.insert(serial).inserted {
                 throw ConfigIssue.duplicateSerial(serial)
