@@ -185,7 +185,7 @@ struct DisplayControlProbe: Codable, Equatable {
 
 // MARK: - DeviceHardware
 
-struct DeviceHardware: DeviceHardwareType, DeviceHardwareThrowing {
+struct DeviceHardware: DeviceHardwareType {
     struct Sources {
         var registry: () throws -> RegistrySnapshot = { RegistrySnapshot() }
         var displays: () throws -> [DisplayIdentity] = { [] }
@@ -487,16 +487,8 @@ struct DeviceHardware: DeviceHardwareType, DeviceHardwareThrowing {
 
     // MARK: Controls
 
-    /// Best-effort discovery: a failure in one source never removes controls
-    /// from the other. A display with a usable serial stays a control even
-    /// when capability and current reads fail (standard fallback choices).
-    func controls() -> [DeviceControl] {
-        (try? controlsThrowing()) ?? []
-    }
-
-    /// Throwing form used by preflight. It only throws when both the display
-    /// and HID++ sources failed; a partial scan still returns its controls.
-    func controlsThrowing() throws -> [DeviceControl] {
+    /// A single failed source leaves the other controls available.
+    func controls() throws -> [DeviceControl] {
         var displayError: Error?
         var hidError: Error?
         var found: [DeviceControl] = []
@@ -715,8 +707,6 @@ struct DeviceHardware: DeviceHardwareType, DeviceHardwareThrowing {
                     deviceID: arguments[1], channelOneBased: channel)
                 print(outcome.rawValue)
             }
-        case "--ddc-displays", "--ddc-read":
-            return DDCChild.run(arguments)
         default:
             return nil
         }

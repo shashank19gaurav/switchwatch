@@ -174,7 +174,7 @@ private func testConfig(_ t: AppTestRunner) throws {
         t.ok(false, "negative step threw unexpected \(error)")
     }
 
-    // Legacy desk-specific config still loads and validates.
+    // An existing desk config retains its peripheral fingerprints.
     let legacyJSON = """
     {
       "displays": [
@@ -190,32 +190,16 @@ private func testConfig(_ t: AppTestRunner) throws {
     """
     let legacy = try decodeConfig(legacyJSON)
     try ConfigLoader.validate(legacy)
-    t.equal(legacy.display(.monitor1)?.serial, "LEFT123", "legacy display resolves by role")
-    t.equal(legacy.display(.monitor1)?.windowsInput, nil, "legacy Monitor 1 Windows input may be unknown")
     t.ok(legacy.profiles.isEmpty, "legacy file has no generic profiles")
     t.ok(legacy.peripherals.byRole[.mouse] != nil, "legacy mouse role decodes")
 
-    // Saving preserves the legacy blocks verbatim.
+    // Saving retains the peripheral fingerprints.
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
     let saved = String(decoding: try encoder.encode(legacy), as: UTF8.self)
-    t.ok(saved.contains("\"displays\""), "saved config keeps the legacy displays block")
     t.ok(saved.contains("\"peripherals\""), "saved config keeps the legacy peripherals block")
     t.ok(saved.contains("\"profiles\""), "saved config writes the profiles key")
     t.ok(saved.contains("\"alertPreferences\""), "saved config writes the alertPreferences key")
-
-    // Legacy validation still applies when the block is present.
-    do {
-        let bad = try decodeConfig(legacyJSON.replacingOccurrences(
-            of: "\"windowsInput\": null", with: "\"windowsInput\": 27"))
-        try ConfigLoader.validate(bad)
-        t.ok(false, "legacy Monitor 1 USB-C port accepted")
-    } catch let issue as ConfigIssue {
-        t.ok(issue.description.contains("monitor1.windowsInput"),
-             "legacy Monitor 1 port rule still enforced")
-    } catch {
-        t.ok(false, "legacy port threw unexpected \(error)")
-    }
 
     // Missing and malformed files.
     do {
@@ -288,9 +272,11 @@ private final class HardwareFake: DeviceHardwareType {
 
     init(controls: [DeviceControl]) { self.controlsList = controls }
 
-    func inventory() throws -> [DeskDevice] { controlsList.map { $0.device } }
 
-    func controls() -> [DeviceControl] { controlsList }
+    func controls() throws -> [DeviceControl] {
+        if let controlsError { throw controlsError }
+        return controlsList
+    }
 
     func apply(_ step: SwitchStep) throws {
         applied.append(step)
@@ -312,7 +298,6 @@ private func testExecutor(_ t: AppTestRunner) {
     let report = ProfileExecutor(hardware: fake).run(profile: profile)
     t.ok(!report.failed, "complete profile succeeds")
     t.ok(report.commandSent, "complete profile sent its command")
-    t.ok(report.pointerCommandSent, "pointer step was sent")
     t.equal(fake.applied.map { $0.deviceID }, [monitor2ID, monitor1ID, mouseID],
             "writes monitor 2, monitor 1, then the pointer last")
     t.equal(report.steps.first?.status, .ok, "preflight passes")
@@ -403,12 +388,11 @@ private func testExecutor(_ t: AppTestRunner) {
         step: SwitchStep(deviceID: monitor1ID, kind: .displayInput, value: 18))
     t.ok(!singleReport.failed, "single display step succeeds")
     t.equal(single.applied.map { $0.deviceID }, [monitor1ID], "single step writes once")
-    t.ok(!singleReport.pointerCommandSent, "a display step is not a pointer command")
 
     let singlePointer = HardwareFake(controls: controls)
     let singlePointerReport = ProfileExecutor(hardware: singlePointer).run(
         step: SwitchStep(deviceID: mouseID, kind: .logitechChannel, value: 3))
-    t.ok(singlePointerReport.pointerCommandSent, "a pointer step reports the pointer command")
+    t.ok(singlePointerReport.commandSent, "a direct channel command succeeds")
 
     // HID++ is sent, never claimed verified; DDC display inputs verify.
     let hidppDetail = report.steps.last?.detail ?? ""

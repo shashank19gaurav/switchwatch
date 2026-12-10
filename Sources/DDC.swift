@@ -11,20 +11,6 @@
 import Foundation
 import IOKit
 
-public struct Display: Codable, Equatable {
-    public let serial: String
-    public let name: String
-
-    public init(serial: String, name: String) {
-        self.serial = serial
-        self.name = name
-    }
-}
-
-/// One external DCPAVServiceProxy. `serial` is the EDID alphanumeric serial and
-/// is the only writable display identity. `fallback` is an inventory-only token
-/// (the proxy's registry entry id) used when no EDID serial is readable; an
-/// identifier built from it is never accepted by a DDC write.
 public struct DisplayIdentity: Codable, Equatable {
     public let serial: String?
     public let name: String?
@@ -150,15 +136,6 @@ public enum DDC {
                     productID: $0.productID,
                     serialNumber: $0.serialNumber)
             }
-        }
-    }
-
-    /// Lists every external DCPAVServiceProxy that exposes an EDID serial,
-    /// including displays macOS is not driving.
-    public static func displays() throws -> [Display] {
-        try displayIdentities().compactMap { identity in
-            guard let serial = identity.serial else { return nil }
-            return Display(serial: serial, name: identity.name ?? "Unknown Display")
         }
     }
 

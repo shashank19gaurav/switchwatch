@@ -378,7 +378,7 @@ extension SettingsWindowController: NSTableViewDataSource, NSTableViewDelegate {
         case "Value":
             guard let value = step.value else { return "Unresolved" }
             return control?.choices.first(where: { $0.value == value })?.name
-                ?? HandoffInput(rawValue: value)?.title
+                ?? (step.kind == .displayInput ? DeviceHardware.inputName(value) : nil)
                 ?? "Value \(value)"
         default:
             return nil

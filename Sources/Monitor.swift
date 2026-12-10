@@ -84,14 +84,6 @@ struct NotificationSettingsRefresh {
 }
 
 enum AppText {
-    static func roleTitle(_ role: PeripheralRole) -> String {
-        switch role {
-        case .keyboard: return "Keyboard"
-        case .mouse: return "Mouse"
-        case .webcam: return "Webcam"
-        }
-    }
-
     static func describe(_ error: Error) -> String {
         if let localized = error as? LocalizedError, let description = localized.errorDescription {
             return description
@@ -154,8 +146,6 @@ struct MonitorEngine {
         self.now = start
         self.phase = .starting(until: start.addingTimeInterval(timing.startupGrace))
     }
-
-    var canStartHandoff: Bool { phase.canStartHandoff }
 
     func alertEnabled(for id: String) -> Bool { alertsEnabled[id] ?? false }
 
@@ -304,14 +294,6 @@ struct MonitorEngine {
         // advancePhase clears them when it expires.
         phase = .settling(until: date.addingTimeInterval(timing.failureSettle))
         return []
-    }
-
-    /// A run whose pointer never left: the command was sent but departure
-    /// was never confirmed. Report it once, then rearm after settling.
-    mutating func departureUnconfirmed(at date: Date) -> [MonitorEffect] {
-        now = date
-        phase = .settling(until: date.addingTimeInterval(timing.failureSettle))
-        return [.notifyUnconfirmedDeparture("Departure was not confirmed.")]
     }
 
     mutating func resumeMonitoring(at date: Date) -> [MonitorEffect] {

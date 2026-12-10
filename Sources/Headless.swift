@@ -37,7 +37,6 @@ enum Headless {
     private static func runTests() -> Int32 {
         let suites: [(String, () throws -> Int)] = [
             ("DDC", runDDCTests),
-            ("Peripheral", runPeripheralTests),
             ("HID++", runMouseTests),
             ("Hardware", runHardwareTests),
             ("App", runAppTests),
@@ -65,7 +64,7 @@ enum Headless {
                 } ?? "-"
                 print("\(device.category.rawValue)\t\(device.name)\t\(device.id)\t\(model)")
             }
-            for control in hardware.controls() {
+            for control in try hardware.controls() {
                 let current = control.current.map(String.init) ?? "unknown"
                 let choices = control.choices.map { "\($0.name) (\($0.value))" }.joined(separator: ", ")
                 print("\(control.kind.rawValue)\t\(control.device.id)\tcurrent=\(current)\t\(choices)")

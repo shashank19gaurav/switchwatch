@@ -4,8 +4,7 @@ import Foundation
 /// by Headless) discovers inventory and controls and applies one bounded
 /// step; tests inject fakes instead.
 protocol DeviceHardwareType {
-    func inventory() throws -> [DeskDevice]
-    func controls() -> [DeviceControl]
+    func controls() throws -> [DeviceControl]
     func apply(_ step: SwitchStep) throws
 }
 
@@ -13,14 +12,6 @@ enum StepStatus: Equatable {
     case ok
     case failed
     case unverified
-
-    var label: String {
-        switch self {
-        case .ok: return "ok"
-        case .failed: return "failed"
-        case .unverified: return "unverified"
-        }
-    }
 
     var symbol: String {
         switch self {
@@ -41,8 +32,6 @@ struct HandoffReport: Equatable {
     var steps: [Step] = []
     /// True when every step was sent, so the run may enter the away state.
     var commandSent = false
-    /// Pointer steps exist and were sent; their departure is awaited.
-    var pointerCommandSent = false
 
     var failed: Bool {
         steps.contains { $0.status == .failed || $0.status == .unverified }
@@ -115,7 +104,7 @@ struct ProfileExecutor {
 
         let controls: [DeviceControl]
         do {
-            controls = try freshControls()
+            controls = try hardware.controls()
         } catch {
             report.steps.append(.init(
                 title: "Preflight",
@@ -181,12 +170,10 @@ struct ProfileExecutor {
         let ordered = resolved.filter { $0.control.device.category != .pointer }
             + resolved.filter { $0.control.device.category == .pointer }
 
-        var pointerSent = false
         for item in ordered {
             let title = "\(item.control.device.name): \(item.choiceName)"
             do {
                 try hardware.apply(item.step)
-                if item.control.device.category == .pointer { pointerSent = true }
                 let already = item.control.current == item.step.value
                 // DDC display inputs are read back, so they verify. A
                 // HID++ host change cannot confirm the remote side; the
@@ -207,32 +194,16 @@ struct ProfileExecutor {
                     title: title,
                     status: status,
                     detail: "\(item.choiceName) \(outcome): \(AppText.describe(error)). No retry and no rollback; stopping."))
-                report.pointerCommandSent = pointerSent
                 return report
             }
         }
 
         report.commandSent = true
-        report.pointerCommandSent = pointerSent
         return report
-    }
-
-    /// Prefer the throwing fresh scan when the hardware offers one.
-    private func freshControls() throws -> [DeviceControl] {
-        if let throwing = hardware as? DeviceHardwareThrowing {
-            return try throwing.controlsThrowing()
-        }
-        return hardware.controls()
     }
 
     private static func status(for error: Error) -> StepStatus {
         if let ddcError = error as? DDCServiceError, case .unverified = ddcError { return .unverified }
         return .failed
     }
-}
-
-/// Optional contract for a hardware layer whose control scan can fail; the
-/// executor prefers it so a failed scan never reads as "zero controls".
-protocol DeviceHardwareThrowing {
-    func controlsThrowing() throws -> [DeviceControl]
 }

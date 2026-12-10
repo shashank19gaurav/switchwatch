@@ -41,3 +41,26 @@ final class AppTestRunner {
         return failures
     }
 }
+
+struct TestReporter {
+    private(set) var passed = 0
+    private(set) var failed = 0
+
+    mutating func ok(_ condition: Bool, _ label: String) {
+        if condition {
+            passed += 1
+            print("ok \(passed) - \(label)")
+        } else {
+            fail(label)
+        }
+    }
+
+    mutating func fail(_ label: String) {
+        failed += 1
+        print("FAIL - \(label)")
+    }
+
+    mutating func equal<T: Equatable>(_ actual: T, _ expected: T, _ label: String) {
+        ok(actual == expected, "\(label) — got \(actual), expected \(expected)")
+    }
+}

@@ -1,40 +1,5 @@
 import Foundation
 
-enum DisplayRole: String, Codable, CaseIterable {
-    case monitor1
-    case monitor2
-}
-
-/// The inputs the legacy desk config named, as VCP 0x60 input-source values.
-/// Kept because the bounded DDC child still validates against this set.
-enum HandoffInput: Int, CaseIterable {
-    case usbC = 27
-    case hdmi1 = 17
-    case hdmi2 = 18
-
-    var title: String {
-        switch self {
-        case .usbC: return "USB-C"
-        case .hdmi1: return "HDMI 1"
-        case .hdmi2: return "HDMI 2"
-        }
-    }
-}
-
-struct DisplayConfig: Codable {
-    let role: DisplayRole
-    let name: String
-    let serial: String
-    let macInput: Int
-    let windowsInput: Int?
-
-    var macSource: HandoffInput? { HandoffInput(rawValue: macInput) }
-    var windowsSource: HandoffInput? {
-        guard let windowsInput = windowsInput else { return nil }
-        return HandoffInput(rawValue: windowsInput)
-    }
-}
-
 struct PeripheralsConfig: Codable {
     let keyboard: PeripheralID?
     let mouse: PeripheralID?
@@ -77,21 +42,7 @@ struct PeripheralsConfig: Codable {
         return result
     }
 
-    /// One message per unusable role, for the menu and `--diag`.
-    var roleIssues: [PeripheralRole: String] {
-        var issues: [PeripheralRole: String] = [:]
-        for (role, id) in roles {
-            guard let id = id else {
-                issues[role] = "is missing or malformed; expected {\"vendorID\": …, \"productID\": …}."
-                continue
-            }
-            guard Self.isValid(id) else {
-                issues[role] = "needs a USB VID/PID from 1 through 65535 (vendorID \(id.vendorID), productID \(id.productID)); replace the sample placeholders."
-                continue
-            }
-        }
-        return issues
-    }
+
 }
 
 /// The user-local config. Generic form:
@@ -106,31 +57,27 @@ struct PeripheralsConfig: Codable {
 ///     }
 ///
 /// A step with `"value": null` (or no `value` key) is unresolved: the profile
-/// it belongs to stays disabled until Settings gives it a value. The legacy
-/// desk-specific `displays`/`peripherals` blocks remain readable for
-/// migration and are preserved verbatim when the file is saved again.
+/// it belongs to stays disabled until Settings gives it a value. The old
+/// peripheral fingerprints are used only to bind staged local IDs.
 struct Config: Codable {
     var profiles: [SwitchProfile] = []
     /// Per-device alert choices by stable device ID. A missing key inherits
     /// the device category default (keyboards and pointers on, others off).
     var alertPreferences: [String: Bool] = [:]
-    var legacyDisplays: [DisplayConfig]?
     var legacyPeripherals: PeripheralsConfig?
 
     init(
         profiles: [SwitchProfile] = [],
         alertPreferences: [String: Bool] = [:],
-        legacyDisplays: [DisplayConfig]? = nil,
         legacyPeripherals: PeripheralsConfig? = nil
     ) {
         self.profiles = profiles
         self.alertPreferences = alertPreferences
-        self.legacyDisplays = legacyDisplays
         self.legacyPeripherals = legacyPeripherals
     }
 
     private enum CodingKeys: String, CodingKey {
-        case profiles, alertPreferences, displays, peripherals
+        case profiles, alertPreferences, peripherals
     }
 
     init(from decoder: Decoder) throws {
@@ -138,8 +85,6 @@ struct Config: Codable {
         profiles = try container.decodeIfPresent([SwitchProfile].self, forKey: .profiles) ?? []
         alertPreferences = try container.decodeIfPresent(
             [String: Bool].self, forKey: .alertPreferences) ?? [:]
-        legacyDisplays = try container.decodeIfPresent(
-            [DisplayConfig].self, forKey: .displays)
         // A missing or malformed peripherals block leaves the rest usable;
         // each legacy role then reports its own issue instead of failing.
         legacyPeripherals = (try? container.decodeIfPresent(
@@ -150,17 +95,10 @@ struct Config: Codable {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(profiles, forKey: .profiles)
         try container.encode(alertPreferences, forKey: .alertPreferences)
-        try container.encodeIfPresent(legacyDisplays, forKey: .displays)
         try container.encodeIfPresent(legacyPeripherals, forKey: .peripherals)
     }
 
-    /// Legacy migration source, empty when the file has no legacy block.
-    var displays: [DisplayConfig] { legacyDisplays ?? [] }
     var peripherals: PeripheralsConfig { legacyPeripherals ?? PeripheralsConfig() }
-
-    func display(_ role: DisplayRole) -> DisplayConfig? {
-        displays.first { $0.role == role }
-    }
 
     func alertEnabled(for device: DeskDevice) -> Bool {
         alertPreferences[device.id] ?? device.category.defaultNotify
@@ -223,16 +161,6 @@ enum ConfigIssue: Error, Equatable, CustomStringConvertible {
     case missingFile(String)
     case readFailed(String)
     case malformed(String)
-    case wrongDisplayCount(Int)
-    case displayRoleMissing(DisplayRole)
-    case duplicateDisplayRole(DisplayRole)
-    case duplicateSerial(String)
-    case emptySerial(DisplayRole)
-    case paddedSerial(DisplayRole)
-    case serialContainsNUL(DisplayRole)
-    case emptyDisplayName(DisplayRole)
-    case invalidMacInput(DisplayRole, Int)
-    case invalidWindowsInput(DisplayRole, Int)
     case duplicateProfileID(UUID)
     case emptyProfileName(UUID)
     case emptyStepDeviceID(UUID)
@@ -249,29 +177,6 @@ enum ConfigIssue: Error, Equatable, CustomStringConvertible {
             return "Could not read the config: \(detail)"
         case .malformed(let detail):
             return "Config is not valid JSON: \(detail)"
-        case .wrongDisplayCount(let count):
-            return "Config needs exactly two displays (monitor1 and monitor2); found \(count)."
-        case .displayRoleMissing(let role):
-            return "Config has no \(role.rawValue) display."
-        case .duplicateDisplayRole(let role):
-            return "Config has more than one \(role.rawValue) display."
-        case .duplicateSerial(let serial):
-            return "Two displays share the serial \(serial); each display must match a unique EDID serial."
-        case .emptySerial(let role):
-            return "\(role.rawValue).serial is empty."
-        case .paddedSerial(let role):
-            return "\(role.rawValue).serial has leading or trailing whitespace; use the exact EDID serial."
-        case .serialContainsNUL(let role):
-            return "\(role.rawValue).serial contains a NUL byte; use the exact EDID serial."
-        case .emptyDisplayName(let role):
-            return "\(role.rawValue).name is empty."
-        case .invalidMacInput(let role, let value):
-            return "\(role.rawValue).macInput \(value) is not USB-C (27), HDMI 1 (17) or HDMI 2 (18)."
-        case .invalidWindowsInput(let role, let value):
-            if role == .monitor1 {
-                return "monitor1.windowsInput \(value) must be unset, HDMI 1 (17) or HDMI 2 (18)."
-            }
-            return "monitor2.windowsInput \(value) must be unset or USB-C (27)."
         case .duplicateProfileID(let id):
             return "Two profiles share the id \(id.uuidString)."
         case .emptyProfileName(let id):
@@ -322,7 +227,7 @@ enum ConfigLoader {
         return config
     }
 
-    /// Atomically writes the config, preserving any legacy blocks verbatim.
+    /// Atomically writes the config.
     static func save(_ config: Config, to url: URL = defaultURL) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -333,12 +238,6 @@ enum ConfigLoader {
     }
 
     static func validate(_ config: Config) throws {
-        // The legacy block is validated only when present, so a generic
-        // file without `displays` is fine; a legacy file keeps its old rules.
-        if let legacyDisplays = config.legacyDisplays {
-            try validateLegacyDisplays(legacyDisplays)
-        }
-
         var profileIDs = Set<UUID>()
         for profile in config.profiles {
             if !profileIDs.insert(profile.id).inserted {
@@ -370,50 +269,6 @@ enum ConfigLoader {
         for key in config.alertPreferences.keys
         where key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             throw ConfigIssue.emptyAlertPreferenceKey
-        }
-    }
-
-    private static func validateLegacyDisplays(_ displays: [DisplayConfig]) throws {
-        guard displays.count == 2 else {
-            throw ConfigIssue.wrongDisplayCount(displays.count)
-        }
-        for role in DisplayRole.allCases {
-            let count = displays.filter { $0.role == role }.count
-            if count == 0 { throw ConfigIssue.displayRoleMissing(role) }
-            if count > 1 { throw ConfigIssue.duplicateDisplayRole(role) }
-        }
-
-        var serials = Set<String>()
-        for display in displays {
-            if display.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                throw ConfigIssue.emptyDisplayName(display.role)
-            }
-            let serial = display.serial.trimmingCharacters(in: .whitespacesAndNewlines)
-            if serial.isEmpty {
-                throw ConfigIssue.emptySerial(display.role)
-            }
-            // DDC trims at the matching boundary; reject padding so two roles
-            // can never resolve to the same physical display.
-            guard serial == display.serial else {
-                throw ConfigIssue.paddedSerial(display.role)
-            }
-            guard !serial.utf8.contains(0) else {
-                throw ConfigIssue.serialContainsNUL(display.role)
-            }
-            if !serials.insert(serial).inserted {
-                throw ConfigIssue.duplicateSerial(serial)
-            }
-            if HandoffInput(rawValue: display.macInput) == nil {
-                throw ConfigIssue.invalidMacInput(display.role, display.macInput)
-            }
-            if let windowsInput = display.windowsInput {
-                let allowed: [HandoffInput] = display.role == .monitor1
-                    ? [.hdmi1, .hdmi2]
-                    : [.usbC]
-                guard allowed.contains(where: { $0.rawValue == windowsInput }) else {
-                    throw ConfigIssue.invalidWindowsInput(display.role, windowsInput)
-                }
-            }
         }
     }
 }

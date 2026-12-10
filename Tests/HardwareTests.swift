@@ -108,7 +108,7 @@ func runHardwareTests() throws -> Int {
     testInventoryComposites(&t)
     testDisplayMerging(&t)
     testDisplayInventory(&t)
-    testControls(&t)
+    try testControls(&t)
     try testApply(&t)
     testChildArguments(&t)
     try testServices(&t)
@@ -490,7 +490,7 @@ private func testDisplayInventory(_ t: inout TestReporter) {
 
 // MARK: - Controls
 
-private func testControls(_ t: inout TestReporter) {
+private func testControls(_ t: inout TestReporter) throws {
     let writable = identity(serial: "M1", name: "Left", fallback: "reg-1")
     let inventoryOnly = identity(name: "Unknown", fallback: "reg-2")
 
@@ -500,7 +500,7 @@ private func testControls(_ t: inout TestReporter) {
             displayProbe(inventoryOnly),
         ]
     }))
-    let controls = direct.controls()
+    let controls = try direct.controls()
     t.equal(controls.count, 1, "only a display with an EDID serial becomes a control")
     t.equal(controls.first?.device.id, "display:M1", "the control uses the writable ID")
     t.equal(controls.first?.current, 27, "the current input uses the VCP low byte")
@@ -508,7 +508,7 @@ private func testControls(_ t: inout TestReporter) {
             "capability values provide the choices")
     t.equal(controls.first?.choices.last?.name, "USB-C", "input names are human-readable")
 
-    let fallback = DeviceHardware(sources: .init(displayProbes: {
+    let fallback = try DeviceHardware(sources: .init(displayProbes: {
         [displayProbe(writable, capabilities: nil, current: 0x1112)]
     })).controls()
     t.equal(fallback.first?.choices.map(\.value), [27, 17, 18, 15, 16],
@@ -517,7 +517,7 @@ private func testControls(_ t: inout TestReporter) {
     t.ok(fallback.first?.choices.contains { $0.value == 18 } == true,
          "the current value is part of the fallback choices")
 
-    let totalFailure = DeviceHardware(sources: .init(
+    let totalFailure = try DeviceHardware(sources: .init(
         displayProbes: { [displayProbe(writable, capabilities: nil, current: nil)] }
     )).controls()
     t.equal(totalFailure.first?.choices.map(\.value), [27, 17, 18, 15, 16],
@@ -528,17 +528,17 @@ private func testControls(_ t: inout TestReporter) {
         displays: { [writable] },
         displayProbes: { throw HardwareTestError() }
     ))
-    let fallbackControls = probeFails.controls()
+    let fallbackControls = try probeFails.controls()
     t.equal(fallbackControls.count, 1, "a failed probe scan falls back to the display list")
     t.equal(fallbackControls.first?.choices.map(\.value), [27, 17, 18, 15, 16],
             "the fallback control still offers the standard modes")
 
-    let duplicateProbes = DeviceHardware(sources: .init(displayProbes: {
+    let duplicateProbes = try DeviceHardware(sources: .init(displayProbes: {
         [displayProbe(writable), displayProbe(writable, current: 27)]
     })).controls()
     t.ok(duplicateProbes.isEmpty, "a duplicate display target is dropped, not guessed")
 
-    let hid = DeviceHardware(sources: .init(hidppProbes: {
+    let hid = try DeviceHardware(sources: .init(hidppProbes: {
         [hidppProbe("bluetooth:aabbccddeeff")]
     })).controls()
     t.equal(hid.count, 1, "a HID++ probe becomes a channel control")
@@ -546,7 +546,7 @@ private func testControls(_ t: inout TestReporter) {
     t.equal(hid.first?.choices.map(\.value), [1, 2, 3], "host count bounds the choices")
     t.equal(hid.first?.current, 2, "the current channel is exposed")
 
-    let modelOnly = DeviceHardware(sources: .init(hidppProbes: {
+    let modelOnly = try DeviceHardware(sources: .init(hidppProbes: {
         [
             hidppProbe("bluetooth:model-046d-b023"),
             hidppProbe("usb:046d-b023-unknown"),
@@ -555,14 +555,14 @@ private func testControls(_ t: inout TestReporter) {
     })).controls()
     t.ok(modelOnly.isEmpty, "model-only and unknown identities never become controls")
 
-    let genericHosts = DeviceHardware(sources: .init(hidppProbes: {
+    let genericHosts = try DeviceHardware(sources: .init(hidppProbes: {
         [hidppProbe("bluetooth:aabbccddeeff", hosts: 4, current: 3)]
     })).controls()
     t.equal(genericHosts.first?.choices.map(\.value), [1, 2, 3, 4],
             "a generic byte host count bounds the channel choices")
     t.equal(genericHosts.first?.current, 3, "a generic current channel is accepted")
 
-    let invalidHosts = DeviceHardware(sources: .init(hidppProbes: {
+    let invalidHosts = try DeviceHardware(sources: .init(hidppProbes: {
         [
             hidppProbe("bluetooth:aabbccddeeff", hosts: 0, current: 1),
             hidppProbe("bluetooth:665544332211", hosts: 2, current: 3),
@@ -575,10 +575,10 @@ private func testControls(_ t: inout TestReporter) {
         displayProbes: { [displayProbe(writable)] },
         hidppProbes: { throw HardwareTestError() }
     ))
-    t.equal(hidFails.controls().count, 1,
+    t.equal(try hidFails.controls().count, 1,
             "a HID++ failure does not remove display controls")
     do {
-        _ = try hidFails.controlsThrowing()
+        _ = try hidFails.controls()
         t.ok(true, "a partial control scan does not throw")
     } catch {
         t.ok(false, "a partial control scan threw: \(error)")
@@ -589,12 +589,11 @@ private func testControls(_ t: inout TestReporter) {
         displayProbes: { throw HardwareTestError() },
         hidppProbes: { throw HardwareTestError() }
     ))
-    t.ok(bothFail.controls().isEmpty, "controls() is empty on a total scan failure")
     do {
-        _ = try bothFail.controlsThrowing()
-        t.ok(false, "controlsThrowing() reports a total scan failure")
+        _ = try bothFail.controls()
+        t.ok(false, "controls() reports a total scan failure")
     } catch {
-        t.ok(true, "controlsThrowing() reports a total scan failure")
+        t.ok(true, "controls() reports a total scan failure")
     }
 }
 
@@ -771,7 +770,6 @@ private func testServices(_ t: inout TestReporter) throws {
     t.equal(identities.first?.serial, "M1", "the writable serial survives the child")
     t.equal(ddcRunner.invocations.last?.1, ["--hardware-displays"],
             "the display child flag is used")
-    t.equal(try ddc.displays().count, 1, "config display matching keeps only serials")
 
     ddcRunner.output = ProcessOutput(status: 0, stdout: """
     [{"identity":{"serial":"M1","name":"Left","fallback":"reg-1","builtin":false},

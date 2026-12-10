@@ -26,14 +26,6 @@ struct DDCService {
         self.runner = runner
     }
 
-    /// Every external display with an EDID serial, for config matching.
-    func displays() throws -> [Display] {
-        try displayIdentities().compactMap { identity in
-            guard let serial = identity.serial else { return nil }
-            return Display(serial: serial, name: identity.name ?? "Unknown Display")
-        }
-    }
-
     /// Every external display proxy, including inventory-only identities.
     func displayIdentities() throws -> [DisplayIdentity] {
         let output = try read(["--hardware-displays"])
@@ -45,14 +37,6 @@ struct DDCService {
     func controlProbes() throws -> [DisplayControlProbe] {
         let output = try read(["--hardware-controls"])
         return try decode([DisplayControlProbe].self, from: output, context: "display controls")
-    }
-
-    func readInput(serial: String) throws -> UInt16 {
-        let output = try read(["--ddc-read", serial])
-        guard let raw = UInt16(output.trimmingCharacters(in: .whitespacesAndNewlines)) else {
-            throw DDCServiceError.childFailed("Invalid DDC input readback from helper")
-        }
-        return raw
     }
 
     func setInput(serial: String, input: UInt8) throws {
@@ -116,39 +100,5 @@ struct DDCService {
         } catch {
             throw DDCServiceError.childFailed("Invalid \(context) output from DDC helper")
         }
-    }
-}
-
-enum DDCChild {
-    static func run(_ arguments: [String]) -> Int32 {
-        do {
-            switch arguments.first {
-            case "--ddc-displays" where arguments.count == 1:
-                let displays = try DDC.displays()
-                print(String(decoding: try JSONEncoder().encode(displays), as: UTF8.self))
-            case "--ddc-read" where arguments.count == 2 && validSerial(arguments[1]):
-                print(try DDC.readInput(serial: arguments[1]))
-            default:
-                return invalidUsage()
-            }
-            return 0
-        } catch {
-            writeError(AppText.describe(error))
-            if let ddcError = error as? DDCError, case .verificationFailed = ddcError { return 3 }
-            return 1
-        }
-    }
-
-    private static func validSerial(_ serial: String) -> Bool {
-        !serial.isEmpty && serial == serial.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private static func invalidUsage() -> Int32 {
-        writeError("Invalid DDC helper arguments")
-        return 2
-    }
-
-    private static func writeError(_ message: String) {
-        FileHandle.standardError.write(Data("DDC error: \(message)\n".utf8))
     }
 }

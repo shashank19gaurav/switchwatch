@@ -16,7 +16,7 @@ A `SwitchProfile` has a durable ID, a system name, ordered steps, and stable IDs
 
 Preflight against fresh controls before the first write. The executor preserves configured order within each group and runs every pointer after the other devices. A failed or unverified step stops the run without retrying or rolling back. Individual and profile actions share the command guard. A profile suppresses alerts only for its expected departures. Automatic return waits for fresh stable presence from a previously absent expected input device, with a manual Resume Monitoring action as fallback. Devices still missing alert when monitoring resumes. Per-device alert choices persist by stable ID across launches, and a newly seen ID inherits its category default.
 
-The old desk-specific config remains readable for migration. The user-local upgrade seeds Windows with Monitor 2 on USB-C, Monitor 1 on an unresolved HDMI input, and the matched MX Master 3 on channel 1. It requests keyboard, mouse, and webcam alerts. Resolve the monitor port by visual confirmation during the live test. The sample contains only synthetic identifiers.
+The user-local upgrade seeds Windows with Monitor 2 on USB-C, Monitor 1 on an unresolved HDMI input, and the matched MX Master 3 on channel 1. The old peripheral fingerprints can bind staged alert settings to exact IDs once the devices are detected. Resolve the monitor port by visual confirmation during the live test. The sample contains only synthetic identifiers.
 
 ## Verification
 

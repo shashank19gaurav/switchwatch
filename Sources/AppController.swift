@@ -179,7 +179,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
         controlsInFlight = true
         let generation = controlsGeneration
         controlsQueue.async {
-            let controls = self.hardware.controls()
+            let controls = (try? self.hardware.controls()) ?? []
             DispatchQueue.main.async {
                 guard generation == self.controlsGeneration else { return }
                 self.controlsInFlight = false
