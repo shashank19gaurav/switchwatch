@@ -15,7 +15,8 @@ TARGET="${TARGET:-arm64-apple-macos13.0}"
 # executable in a bounded child process, not a second bundle.
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/Licenses"
-cp Licenses/m1ddc.txt "$APP/Contents/Resources/Licenses/m1ddc.txt"
+cp LICENSE "$APP/Contents/Resources/LICENSE"
+cp Licenses/*.txt "$APP/Contents/Resources/Licenses/"
 cp config.sample.json "$APP/Contents/Resources/config.sample.json"
 
 cat > "$APP/Contents/Info.plist" <<'PLIST'
@@ -47,6 +48,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <string>13.0</string>
     <key>LSUIElement</key>
     <true/>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>Desk Handoff lists connected Bluetooth accessories and notices when they disconnect.</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSPrincipalClass</key>
@@ -59,7 +62,10 @@ PLIST
     -target "$TARGET" \
     Sources/*.swift Tests/*.swift \
     -framework AppKit \
+    -framework CoreAudio \
     -framework CoreFoundation \
+    -framework CoreGraphics \
+    -framework IOBluetooth \
     -framework IOKit \
     -framework ServiceManagement \
     -framework UserNotifications \

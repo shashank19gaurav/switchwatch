@@ -31,7 +31,7 @@ extension LinkPhase {
         return false
     }
 
-    /// The handoff is committed and its departure report may still arrive.
+    /// The handoff is committed and its report may still arrive.
     var isHandoffInProgress: Bool {
         switch self {
         case .switching, .awaitingDeparture: return true
@@ -46,7 +46,7 @@ extension LinkPhase {
         case .switching: return "switching"
         case .awaitingDeparture: return "awaiting departure"
         case .settling: return "settling"
-        case .away: return "away on Windows"
+        case .away: return "away"
         }
     }
 }
@@ -62,8 +62,8 @@ enum MonitorIcon: Equatable {
 }
 
 enum MonitorEffect: Equatable {
-    case notifyMissing(PeripheralRole, String)
-    case notifyUnconfirmedHandoff
+    case notifyMissing(String, String)
+    case notifyUnconfirmedDeparture(String)
 }
 
 struct NotificationSettingsRefresh {
@@ -100,52 +100,56 @@ enum AppText {
     }
 }
 
-/// Pure monitoring state. The app feeds it successful scans and time ticks on
-/// the main thread; it emits notification effects and never touches hardware.
+/// Pure generic monitoring state, keyed by stable device ID. The app feeds
+/// it inventory samples and time ticks on the main thread; it emits
+/// notification effects and never touches hardware.
+///
+/// Alert policy is per device: only devices the user enabled (preference or
+/// category default) alert. A profile run suppresses alerts only for its
+/// expected departures; every other device keeps alerting while a handoff
+/// runs and while away. On return, monitoring rearms after a previously
+/// absent expected input device (keyboard or pointer) is stably present.
 struct MonitorEngine {
-    let roles: [PeripheralRole]
     let timing: MonitorTiming
 
     private(set) var now: Date
     private(set) var phase: LinkPhase
     private(set) var scanError: String?
-    private(set) var presence: [PeripheralRole: Bool] = [:]
-    private(set) var lastNames: [PeripheralRole: String] = [:]
-    private(set) var absentSince: [PeripheralRole: Date] = [:]
-    private(set) var presentSince: [PeripheralRole: Date] = [:]
+    /// Last complete inventory sample, keyed by stable device ID.
+    private(set) var devices: [String: DeskDevice] = [:]
+    private(set) var presentIDs: Set<String> = []
+    private(set) var hasSample = false
+    /// Per-device alert switch, resolved at ingest (preference or default).
+    private(set) var alertsEnabled: [String: Bool] = [:]
+
+    private var absentSince: [String: Date] = [:]
+    private var presentSince: [String: Date] = [:]
     private enum AlertDelivery {
         case submitted(UUID)
         case denied
     }
-
-    private var alertDelivery: [PeripheralRole: AlertDelivery] = [:]
+    private var alertDelivery: [String: AlertDelivery] = [:]
     var notificationsAuthorized = false
 
-    func alertAttempt(for role: PeripheralRole) -> UUID? {
-        guard case .submitted(let id) = alertDelivery[role] else { return nil }
-        return id
-    }
-
-    mutating func notificationDenied(for role: PeripheralRole, attempt: UUID) {
-        guard alertAttempt(for: role) == attempt else { return }
-        alertDelivery[role] = .denied
-        notificationsAuthorized = false
-    }
-
-    /// Time the mouse command returned. Only a successful scan sampled after
-    /// this instant can confirm departure; older presence is not evidence.
+    /// Devices the current run expects to leave the Mac. Only these are
+    /// suppressed while switching/awaiting/settling/away.
+    private(set) var expectedDepartures: Set<String> = []
+    /// Expected devices seen absent during the run; only a fresh stable
+    /// return from one of these can rearm monitoring by itself.
+    private var absentExpected: Set<String> = []
+    /// Expected devices already absent when the run began; their later
+    /// return is not a handoff return.
+    private var absentBeforeRun: Set<String> = []
+    /// Expected devices that returned during the run and are still present.
+    private var returnedDuringRun: Set<String> = []
+    /// Each returning device's own reconnect-grace deadline.
+    private var graceDeadlines: [String: Date] = [:]
+    /// Pointer devices whose post-command absence confirms departure, and
+    /// the instant the pointer command returned.
+    private var watchedPointers: Set<String> = []
     private var departureWatchedFrom: Date?
-    /// Keyboard/mouse roles seen absent during the handoff, and roles already
-    /// absent when it began (that older absence is not a handoff departure).
-    private var absentDuringHandoff: Set<PeripheralRole> = []
-    private var absentBeforeHandoff: Set<PeripheralRole> = []
-    /// Handoff-phase returns still connected when the away state starts.
-    private var returnedDuringHandoff: Set<PeripheralRole> = []
-    /// Each returning role's own reconnect-grace deadline.
-    private var graceDeadlines: [PeripheralRole: Date] = [:]
 
-    init(roles: [PeripheralRole], timing: MonitorTiming = MonitorTiming(), start: Date) {
-        self.roles = roles
+    init(timing: MonitorTiming = MonitorTiming(), start: Date) {
         self.timing = timing
         self.now = start
         self.phase = .starting(until: start.addingTimeInterval(timing.startupGrace))
@@ -153,13 +157,31 @@ struct MonitorEngine {
 
     var canStartHandoff: Bool { phase.canStartHandoff }
 
-    var confirmedMissing: Set<PeripheralRole> {
-        var missing = Set<PeripheralRole>()
-        for role in roles {
-            if let since = absentSince[role],
-               now.timeIntervalSince(since) >= timing.absenceConfirm {
-                missing.insert(role)
-            }
+    func alertEnabled(for id: String) -> Bool { alertsEnabled[id] ?? false }
+
+    mutating func setAlertsEnabled(_ enabled: Bool, for id: String) {
+        alertsEnabled[id] = enabled
+    }
+
+    func alertAttempt(for id: String) -> UUID? {
+        guard case .submitted(let attempt) = alertDelivery[id] else { return nil }
+        return attempt
+    }
+
+    mutating func notificationDenied(for id: String, attempt: UUID) {
+        guard alertAttempt(for: id) == attempt else { return }
+        alertDelivery[id] = .denied
+        notificationsAuthorized = false
+    }
+
+    /// Stable (confirmed) absences of alert-enabled devices that are not
+    /// suppressed by the current run, for the status line and icon.
+    var confirmedMissing: Set<String> {
+        var missing = Set<String>()
+        for (id, since) in absentSince
+        where now.timeIntervalSince(since) >= timing.absenceConfirm
+            && alertsEnabled[id] == true && !isSuppressed(id) {
+            missing.insert(id)
         }
         return missing
     }
@@ -182,128 +204,208 @@ struct MonitorEngine {
         case .starting:
             return "Starting…"
         case .switching:
-            return "Switching to Windows…"
+            return "Switching…"
         case .awaitingDeparture:
-            return "Awaiting mouse departure…"
+            return "Awaiting departure…"
         case .settling:
             return "Resuming monitoring…"
         case .away(let graceUntil):
             if let graceUntil = graceUntil, now < graceUntil {
-                return "Away on Windows — reconnect grace"
+                return "Away — reconnect grace"
             }
-            return "Away on Windows"
+            return "Away"
         case .onMac:
             if let scanError = scanError {
-                return "Peripheral scan failed: \(scanError)"
+                return "Device scan failed: \(scanError)"
             }
             let missing = confirmedMissing
             if !missing.isEmpty {
-                let names = missing.map { AppText.roleTitle($0) }.sorted()
+                let names = missing.map { devices[$0]?.name ?? $0 }.sorted()
                 return "Missing: \(names.joined(separator: ", "))"
             }
             return "Monitoring"
         }
     }
 
-    mutating func beginSwitch(at date: Date) -> [MonitorEffect] {
+    // MARK: - Run lifecycle
+
+    /// A profile run starts. Only its expected departures are suppressed,
+    /// from before the first write.
+    mutating func beginSwitch(expectedDepartures: Set<String>, at date: Date) -> [MonitorEffect] {
         now = date
         clearHandoffTracking()
-        absentBeforeHandoff = Set(roles.filter { isHandoffReturn($0) && presence[$0] == false })
+        self.expectedDepartures = expectedDepartures
+        absentBeforeRun = expectedDepartures.filter { hasSample && !presentIDs.contains($0) }
         phase = .switching
         return []
     }
 
-    /// A successful mouse command always enters awaiting: a scan that finished
-    /// before the command, or a failed scan, says nothing about departure.
+    /// A single-step command starts. Suppresses nothing.
+    mutating func beginSingleStep(at date: Date) -> [MonitorEffect] {
+        now = date
+        clearHandoffTracking()
+        phase = .switching
+        return []
+    }
+
+    /// Every step was sent and at least one pointer moved. A successful
+    /// scan sampled after this instant (and within the departure window)
+    /// with a watched pointer absent confirms departure; until then the
+    /// expected devices stay suppressed.
     mutating func switchSucceeded(at date: Date) -> [MonitorEffect] {
         now = date
+        // Nothing expected to leave: there is no departure to confirm, so
+        // monitoring resumes immediately instead of waiting out a timeout.
+        guard !expectedDepartures.isEmpty else {
+            phase = .onMac
+            return []
+        }
         departureWatchedFrom = date
+        watchedPointers = Set(expectedDepartures.filter {
+            devices[$0]?.category == .pointer
+        })
+        // A profile may expect only non-pointer departures (e.g. a
+        // display-only switch taking a keyboard/webcam away). Any watched
+        // device's fresh absence confirms; pointers are the usual case.
+        if watchedPointers.isEmpty { watchedPointers = expectedDepartures }
         phase = .awaitingDeparture(until: date.addingTimeInterval(timing.departureTimeout))
         return []
     }
 
+    /// Departure confirmed by a fresh sample. Starts a fresh alert cycle
+    /// for expected devices only; unrelated devices keep delivery state.
+    private mutating func enterAway(at date: Date) {
+        // Only watched devices actually observed absent now count as
+        // departed; a still-present expected device is not retroactively
+        // marked absent, so its later return cannot rearm by itself.
+        absentExpected.formUnion(watchedPointers.filter { !presentIDs.contains($0) })
+        let candidates = returnedDuringRun
+        returnedDuringRun = []
+        absentBeforeRun = []
+        departureWatchedFrom = nil
+        watchedPointers = []
+        for id in expectedDepartures { alertDelivery[id] = nil }
+        guard !candidates.isEmpty else {
+            graceDeadlines = [:]
+            phase = .away(graceUntil: nil)
+            return
+        }
+        let deadline = date.addingTimeInterval(timing.reconnectGrace)
+        graceDeadlines = Dictionary(uniqueKeysWithValues: candidates.map { ($0, deadline) })
+        phase = .away(graceUntil: deadline)
+    }
+
+    /// The run failed or could not be verified. After a short settle,
+    /// normal monitoring (and alerts) resume.
     mutating func switchFailed(at date: Date) -> [MonitorEffect] {
         now = date
         clearHandoffTracking()
+        // Expected departures stay suppressed through the settle window;
+        // advancePhase clears them when it expires.
         phase = .settling(until: date.addingTimeInterval(timing.failureSettle))
         return []
+    }
+
+    /// A run whose pointer never left: the command was sent but departure
+    /// was never confirmed. Report it once, then rearm after settling.
+    mutating func departureUnconfirmed(at date: Date) -> [MonitorEffect] {
+        now = date
+        phase = .settling(until: date.addingTimeInterval(timing.failureSettle))
+        return [.notifyUnconfirmedDeparture("Departure was not confirmed.")]
     }
 
     mutating func resumeMonitoring(at date: Date) -> [MonitorEffect] {
         now = date
         clearHandoffTracking()
+        expectedDepartures = []
         phase = .onMac
         return []
     }
 
-    /// Advances phase deadlines only. Alerts are evaluated from successful
-    /// scans so a stale absence cannot alert just before a reconnect scan.
+    // MARK: - Samples
+
     mutating func tick(at date: Date) -> [MonitorEffect] {
         now = date
         return advancePhase()
     }
 
-    /// `startedAt` is when the registry was actually sampled, tagged across
-    /// queues. It defaults to the delivery time for callers that sample at once.
+    /// `sample` is one complete inventory. `alerts` resolves each device's
+    /// switch for this sample. `startedAt` tags when the registry was read.
     mutating func scanSucceeded(
-        _ names: [PeripheralRole: String],
+        _ sample: [DeskDevice],
+        alerts: [String: Bool],
         startedAt: Date? = nil,
         at date: Date
     ) -> [MonitorEffect] {
         let sampledAt = startedAt ?? date
         now = date
         scanError = nil
+        hasSample = true
 
-        for role in roles {
-            let wasPresent = presence[role]
-            let isPresent = names[role] != nil
-            presence[role] = isPresent
-            if isPresent {
-                if wasPresent == false || absentSince[role] != nil {
-                    if presentSince[role] == nil { presentSince[role] = date }
-                }
-                if let name = names[role] { lastNames[role] = name }
-                absentSince[role] = nil
-                // A reconnect is stable only after the same confirmation
-                // window used for absence; a one-sample blip must not rearm
-                // the alert.
-                if let since = presentSince[role],
-                   date.timeIntervalSince(since) >= timing.absenceConfirm {
-                    alertDelivery[role] = nil
-                    presentSince[role] = nil
-                }
-            } else {
-                presentSince[role] = nil
-                if absentSince[role] == nil {
-                    absentSince[role] = date
-                }
+        var fresh: [String: DeskDevice] = [:]
+        for device in sample {
+            // A composite device occupies one row; keep the first record.
+            if fresh[device.id] == nil { fresh[device.id] = device }
+        }
+        let previousPresent = presentIDs
+        let currentIDs = Set(fresh.keys)
+
+        for (id, device) in fresh {
+            devices[id] = device
+            alertsEnabled[id] = alerts[id] ?? device.category.defaultNotify
+            if previousPresent.contains(id) || absentSince[id] != nil {
+                if presentSince[id] == nil { presentSince[id] = date }
             }
-            if isHandoffReturn(role) {
-                trackHandoffReturn(role, wasPresent: wasPresent == true, isPresent: isPresent, at: date)
+            absentSince[id] = nil
+            // Stable reconnect: present through the confirmation window.
+            if let since = presentSince[id],
+               date.timeIntervalSince(since) >= timing.absenceConfirm {
+                alertDelivery[id] = nil
+                presentSince[id] = nil
             }
         }
+        // The tracked universe is every known device plus every device the
+        // caller resolved an alert switch for. A device absent from the
+        // very first sample still gets an absence clock.
+        let universe = Set(devices.keys).union(alerts.keys).union(presentIDs)
+        for id in universe.subtracting(currentIDs) {
+            if let enabled = alerts[id] { alertsEnabled[id] = enabled }
+            presentSince[id] = nil
+            if absentSince[id] == nil { absentSince[id] = date }
+        }
+        presentIDs = currentIDs
 
-        // Departure is confirmed only by a successful scan sampled after the
-        // command returned and within the bounded waiting window; a
+        trackExpectedReturns(previousPresent: previousPresent, at: date)
+
+        // Departure is confirmed only by a successful scan sampled after
+        // the command returned and within the bounded waiting window; a
         // pre-command or failed-scan absence never counts.
         if case .awaitingDeparture(let until) = phase,
            let watchedFrom = departureWatchedFrom,
            sampledAt > watchedFrom,
            sampledAt <= until,
-           presence[.mouse] == false {
+           watchedPointers.contains(where: { !presentIDs.contains($0) }) {
             enterAway(at: date)
         }
 
         var effects = advancePhase()
 
-        // The earliest active deadline is the overall grace end; a candidate
-        // that left was already dropped, so survivors are present now.
-        if case .away(let graceUntil?) = phase, sampledAt >= graceUntil {
+        // Grace ends only on a sample taken after a returning candidate's
+        // deadline with that candidate present in the sample itself.
+        if case .away = phase,
+           graceDeadlines.contains(where: { sampledAt >= $0.value && presentIDs.contains($0.key) }) {
             graceDeadlines = [:]
+            expectedDepartures = []
             phase = .onMac
         }
 
-        if case .onMac = phase {
+        // Alerts evaluate in every phase; each device is gated by its own
+        // suppression (a run suppresses only its expected departures, so
+        // unrelated devices alert and retry even during settling/away).
+        // The startup grace is the only quiet window.
+        if case .starting = phase {
+            // Grace: no alerts yet.
+        } else {
             effects.append(contentsOf: evaluateAlerts())
         }
         return effects
@@ -315,134 +417,127 @@ struct MonitorEngine {
         return advancePhase()
     }
 
-    private func isHandoffReturn(_ role: PeripheralRole) -> Bool {
-        role == .keyboard || role == .mouse
+    // MARK: - Internals
+
+    private func isSuppressed(_ id: String) -> Bool {
+        guard expectedDepartures.contains(id) else { return false }
+        switch phase {
+        case .switching, .awaitingDeparture, .settling, .away: return true
+        default: return false
+        }
     }
 
-    /// Only a role that truly went absent during or after the handoff can
-    /// establish a returning candidate, and a candidate that leaves again
-    /// stops qualifying.
-    private mutating func trackHandoffReturn(
-        _ role: PeripheralRole,
-        wasPresent: Bool,
-        isPresent: Bool,
-        at date: Date
-    ) {
-        switch phase {
-        case .switching, .awaitingDeparture:
-            if isPresent {
-                if absentBeforeHandoff.remove(role) != nil { return }
-                if !wasPresent, absentDuringHandoff.contains(role) {
-                    returnedDuringHandoff.insert(role)
+    private func isInputDevice(_ id: String) -> Bool {
+        guard let category = devices[id]?.category else { return false }
+        return category == .keyboard || category == .pointer
+    }
+
+    private mutating func trackExpectedReturns(previousPresent: Set<String>, at date: Date) {
+        for id in expectedDepartures where isInputDevice(id) {
+            let isPresent = presentIDs.contains(id)
+            let wasPresent = previousPresent.contains(id)
+            switch phase {
+            case .switching, .awaitingDeparture:
+                if isPresent {
+                    if absentBeforeRun.remove(id) != nil { continue }
+                    if !wasPresent, absentExpected.contains(id) {
+                        returnedDuringRun.insert(id)
+                    }
+                } else {
+                    if !absentBeforeRun.contains(id) {
+                        absentExpected.insert(id)
+                    }
+                    returnedDuringRun.remove(id)
                 }
-            } else {
-                if !absentBeforeHandoff.contains(role) {
-                    absentDuringHandoff.insert(role)
-                }
-                returnedDuringHandoff.remove(role)
-            }
-        case .away:
-            if isPresent {
-                guard !wasPresent, absentDuringHandoff.contains(role) else { return }
-                graceDeadlines[role] = date.addingTimeInterval(timing.reconnectGrace)
-                phase = .away(graceUntil: graceDeadlines.values.min())
-            } else {
-                // Only an observed present-to-absent transition can start a
-                // departure; an absence already running before the handoff
-                // must not qualify as a new one.
-                if wasPresent { absentDuringHandoff.insert(role) }
-                if graceDeadlines.removeValue(forKey: role) != nil {
+            case .away:
+                if isPresent {
+                    // Any fresh present-to-present sample of an absent
+                    // expected device starts its grace; the deadline, not
+                    // this sample, gates the rearm.
+                    guard !wasPresent, absentExpected.contains(id) else { continue }
+                    if graceDeadlines[id] == nil {
+                        graceDeadlines[id] = date.addingTimeInterval(timing.reconnectGrace)
+                    }
                     phase = .away(graceUntil: graceDeadlines.values.min())
+                } else {
+                    if wasPresent { absentExpected.insert(id) }
+                    if graceDeadlines.removeValue(forKey: id) != nil {
+                        phase = .away(graceUntil: graceDeadlines.values.min())
+                    }
+                    returnedDuringRun.remove(id)
                 }
+            default:
+                break
             }
-        default:
-            break
         }
     }
 
     private mutating func clearHandoffTracking() {
-        departureWatchedFrom = nil
-        absentDuringHandoff = []
-        absentBeforeHandoff = []
-        returnedDuringHandoff = []
+        absentExpected = []
+        absentBeforeRun = []
+        returnedDuringRun = []
         graceDeadlines = [:]
-    }
-
-    private mutating func enterAway(at date: Date) {
-        absentDuringHandoff.insert(.mouse)
-        let candidates = returnedDuringHandoff
-        returnedDuringHandoff = []
-        absentBeforeHandoff = []
+        watchedPointers = []
         departureWatchedFrom = nil
-        // A confirmed departure starts a fresh alert cycle: a device already
-        // alerted before leaving (for example the webcam) alerts again if it
-        // is still missing when monitoring resumes.
-        alertDelivery.removeAll()
-        guard !candidates.isEmpty else {
-            graceDeadlines = [:]
-            phase = .away(graceUntil: nil)
-            return
-        }
-        let deadline = date.addingTimeInterval(timing.reconnectGrace)
-        graceDeadlines = Dictionary(uniqueKeysWithValues: candidates.map { ($0, deadline) })
-        phase = .away(graceUntil: deadline)
     }
 
     private mutating func advancePhase() -> [MonitorEffect] {
-        var effects: [MonitorEffect] = []
         switch phase {
         case .starting(let until) where now >= until:
             phase = .onMac
         case .settling(let until) where now >= until:
+            expectedDepartures = []
             phase = .onMac
         case .awaitingDeparture(let until) where now >= until:
             // No fresh confirming scan arrived in time: say so once, then
-            // rearm. Old presence never confirms departure.
+            // settle and rearm. Old presence never confirms departure.
             departureWatchedFrom = nil
-            phase = .onMac
-            effects.append(.notifyUnconfirmedHandoff)
+            watchedPointers = []
+            phase = .settling(until: now.addingTimeInterval(timing.failureSettle))
+            return [.notifyUnconfirmedDeparture("Departure was not confirmed within \(Int(timing.departureTimeout)) seconds.")]
         default:
             break
         }
-        return effects
+        return []
     }
 
     private mutating func evaluateAlerts() -> [MonitorEffect] {
         guard scanError == nil else { return [] }
         var effects: [MonitorEffect] = []
-        for role in roles {
-            guard let since = absentSince[role],
-                  now.timeIntervalSince(since) >= timing.absenceConfirm else { continue }
-            switch alertDelivery[role] {
+        for id in absentSince.keys.sorted() {
+            guard let since = absentSince[id],
+                  now.timeIntervalSince(since) >= timing.absenceConfirm,
+                  alertsEnabled[id] == true,
+                  !isSuppressed(id) else { continue }
+            switch alertDelivery[id] {
             case .submitted: continue
-            case .denied where !notificationsAuthorized: continue
+            case .denied:
+                // A denied attempt retries on a fresh scan once
+                // authorization is deliverable again; suppression above
+                // still protects expected devices during a run.
+                guard notificationsAuthorized else { continue }
             default: break
             }
-            alertDelivery[role] = .submitted(UUID())
-            effects.append(.notifyMissing(role, lastNames[role] ?? AppText.roleTitle(role)))
+            alertDelivery[id] = .submitted(UUID())
+            effects.append(.notifyMissing(id, devices[id]?.name ?? id))
         }
         return effects
     }
 }
 
-/// Shared gate for the combined menu action.
+/// Shared gate for menu commands.
 enum HandoffGate {
-    static func blockers(busy: Bool, configError: String?, config: Config?, phase: LinkPhase?) -> [String] {
+    static func blockers(busy: Bool, configError: String?, phase: LinkPhase?) -> [String] {
         var reasons: [String] = []
         if busy { reasons.append("A command is already running") }
         if let configError = configError { reasons.append("Config error: \(configError)") }
-        guard let config = config else {
-            if configError == nil { reasons.append("No configuration loaded") }
-            return reasons
-        }
         guard let phase = phase else {
             reasons.append("Monitoring is not initialized")
             return reasons
         }
         if !phase.canStartHandoff {
-            reasons.append("Handoff is unavailable while \(phase.shortName)")
+            reasons.append("Commands are unavailable while \(phase.shortName)")
         }
-        reasons.append(contentsOf: config.combinedBlockers)
         return reasons
     }
 }

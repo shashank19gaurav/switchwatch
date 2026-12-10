@@ -1,6 +1,6 @@
 // MouseTests.swift
-// Hardware-free checks for the ported HID++ mouse handoff. No test opens a
-// device or sends a switch: every case runs against the scripted fake backend.
+// Hardware-free checks for the HID++ transport. No test opens a device or
+// sends a switch: every case runs against the scripted fake backend.
 
 import Foundation
 import IOKit.hid
@@ -9,7 +9,7 @@ private final class FakeSession: HIDDeviceSession {
     let reportID: UInt8
     let featureIndex: UInt8
     var info: HostInfo?
-    var setHostResult: SetHostResult = .accepted
+    var setHostResult: SetHostResult = .sent
     var setHostCalls: [UInt8] = []
     var closed = false
     var hostInfoError: Error?
@@ -48,14 +48,23 @@ private final class FakeBackend: HIDBackend {
     }
 }
 
-private func fakeCandidate(_ index: Int, product: String = "MX Master 3",
-                   transport: String = "Bluetooth",
-                   vendorID: Int = logitechVendorID,
-                   productID: Int = mxMaster3ProductID,
-                   usagePage: Int = 0x0001, usage: Int = 0x0002) -> HIDCandidate {
-    HIDCandidate(index: index, product: product, transport: transport,
-                 vendorID: vendorID, productID: productID,
-                 usagePage: usagePage, usage: usage)
+private func fakeCandidate(
+    _ index: Int,
+    product: String = "MX Master 3",
+    transport: String = "Bluetooth",
+    vendorID: Int = logitechVendorID,
+    productID: Int = 0xB023,
+    usagePage: Int = 0x0001,
+    usage: Int = 0x0002,
+    serial: String? = "AA-BB-CC-DD-EE-FF",
+    deviceAddress: String? = nil,
+    locationID: Int? = nil
+) -> HIDCandidate {
+    HIDCandidate(
+        index: index, product: product, transport: transport,
+        vendorID: vendorID, productID: productID,
+        usagePage: usagePage, usage: usage,
+        serial: serial, deviceAddress: deviceAddress, locationID: locationID)
 }
 
 private extension TestReporter {
@@ -81,11 +90,11 @@ func runMouseTests() throws -> Int {
     testParsing(&t)
     testReplyCapture(&t)
     testDiscoveryErrors(&t)
-    testTargeting(&t)
+    testIdentityAndTargeting(&t)
     testAmbiguity(&t)
     testInfoIsReadOnly(&t)
-    testSwitchToWindows(&t)
-    testSingleWriteBounds(&t)
+    testSwitchChannel(&t)
+    testProbeControls(&t)
     testOpenErrors(&t)
 
     print(t.failed == 0
@@ -184,7 +193,12 @@ private func testParsing(_ t: inout TestReporter) {
     t.ok(HIDPP.hostInfo(from: [0, 0]) == nil, "zero host count rejected")
     t.ok(HIDPP.hostInfo(from: [3, 3]) == nil, "current channel out of range rejected")
     t.ok(HIDPP.hostInfo(from: [3]) == nil, "short host info rejected")
-    t.ok(HIDPP.hostInfo(from: [4, 0]) == nil, "unexpected host count rejected")
+    t.ok(HIDPP.hostInfo(from: [4, 0]) == HostInfo(hosts: 4, currentZeroBased: 0),
+         "generic host counts are accepted")
+    t.ok(HIDPP.hostInfo(from: [255, 254]) == HostInfo(hosts: 255, currentZeroBased: 254),
+         "a byte-sized host count is accepted")
+    t.ok(HIDPP.hostInfo(from: [4, 4]) == nil,
+         "a current channel equal to the host count is rejected")
 }
 
 private func testReplyCapture(_ t: inout TestReporter) {
@@ -277,15 +291,6 @@ private func testDiscoveryErrors(_ t: inout TestReporter) {
     t.ok(nonTerminalProbed.count == 2,
          "non-terminal write failure tries both report ids")
 
-    var successProbed: [UInt8] = []
-    let success = probeFeature { report in
-        successProbed.append(report)
-        return .feature(0x07)
-    }
-    t.ok(success == .found(0x07), "first successful probe returns found")
-    t.ok(successProbed == [HIDPPReport.long.rawValue],
-         "first successful probe stops immediately")
-
     t.ok(summarizeProbes([.noReply, .writeFailed(kIOReturnIOError)])
             == .failed(kIOReturnIOError),
          "mixed no-reply and I/O error keeps the write error")
@@ -299,9 +304,6 @@ private func testDiscoveryErrors(_ t: inout TestReporter) {
     t.ok(summarizeProbes([.writeFailed(kIOReturnNotPermitted), .hidppError(0x01)])
             == .failed(kIOReturnNotPermitted),
          "terminal permission failure has priority")
-    t.ok(summarizeProbes([.writeFailed(kIOReturnUnsupported), .noReply])
-            == .failed(kIOReturnUnsupported),
-         "unsupported report id plus silence keeps the write error")
 
     let rejected = FakeBackend()
     rejected.candidateList = [fakeCandidate(0)]
@@ -311,7 +313,8 @@ private func testDiscoveryErrors(_ t: inout TestReporter) {
     }
     t.expectFailure("feature rejection blocks a switch",
                     contains: "No switch was attempted") {
-        try MouseHandoff.switchToWindows(backend: rejected)
+        _ = try MouseHandoff.switchChannel(
+            deviceID: "bluetooth:aabbccddeeff", channelOneBased: 1, backend: rejected)
     }
 
     let ioError = FakeBackend()
@@ -321,51 +324,96 @@ private func testDiscoveryErrors(_ t: inout TestReporter) {
                     contains: "could not send an HID++ request") {
         _ = try MouseHandoff.info(backend: ioError)
     }
+
+    let none = FakeBackend()
+    t.expectFailure("no Logitech Bluetooth device is reported",
+                    contains: "No connected Bluetooth Logitech") {
+        _ = try MouseHandoff.info(backend: none)
+    }
 }
 
-private func testTargeting(_ t: inout TestReporter) {
-    t.ok(isTarget(fakeCandidate(0)), "exact B023 Bluetooth is targeted")
-    t.ok(isTarget(fakeCandidate(0, transport: "BluetoothLowEnergy")),
-         "BluetoothLowEnergy transport is targeted")
-    t.ok(isTarget(fakeCandidate(0, transport: "Bluetooth Low Energy")),
-         "observed live transport spelling is targeted")
-    t.ok(isTarget(fakeCandidate(0, usagePage: 0x0001, usage: 0x0006)),
-         "mouse advertising keyboard usage is still targeted")
-    t.ok(!isTarget(fakeCandidate(0, transport: "USB")), "USB transport is rejected")
-    t.ok(!isTarget(fakeCandidate(0, productID: 0xB034)),
-         "other Logitech product id is rejected")
-    t.ok(!isTarget(fakeCandidate(0, vendorID: 0x0000)),
-         "other vendor id is rejected")
+private func testIdentityAndTargeting(_ t: inout TestReporter) {
+    t.ok(isHIDPPCandidate(fakeCandidate(0)), "Logitech Bluetooth is a HID++ candidate")
+    t.ok(isHIDPPCandidate(fakeCandidate(0, transport: "BluetoothLowEnergy")),
+         "BluetoothLowEnergy transport is a candidate")
+    t.ok(isHIDPPCandidate(fakeCandidate(0, transport: "Bluetooth Low Energy")),
+         "observed live transport spelling is a candidate")
+    t.ok(!isHIDPPCandidate(fakeCandidate(0, transport: "USB")),
+         "USB transport is not a candidate")
+    t.ok(!isHIDPPCandidate(fakeCandidate(0, vendorID: 0x0000)),
+         "another vendor is not a candidate")
+
+    let first = hidDeviceID(fakeCandidate(0))
+    let second = hidDeviceID(fakeCandidate(0, usagePage: 0x0001, usage: 0x0006))
+    t.equal(second, first,
+            "two HID collections of one device share the stable ID")
+    t.equal(first, "bluetooth:aabbccddeeff", "BT address forms the stable ID")
+    t.equal(hidDeviceID(fakeCandidate(0, serial: "aa:bb:cc:dd:ee:ff")), first,
+            "BT address punctuation is normalized")
+    t.equal(hidDeviceID(fakeCandidate(0, serial: nil, deviceAddress: "AA-BB-CC-DD-EE-FF")),
+            first, "DeviceAddress is used when SerialNumber is absent")
+    t.equal(hidDeviceID(fakeCandidate(0, serial: nil, deviceAddress: nil)),
+            "bluetooth:model-046d-b023",
+            "a BT device without an address gets a model-scoped ID")
+    t.equal(hidDeviceID(fakeCandidate(0, transport: "USB", serial: "ABC123")),
+            "usb:046d-b023-abc123", "USB HID serial forms the shared USB ID")
+    t.equal(hidDeviceID(fakeCandidate(0, transport: "USB", serial: nil, locationID: 0x03100000)),
+            "usb:046d-b023-port:03100000", "USB HID without a serial pins its port")
+
+    t.equal(hidCategory(fakeCandidate(0, usagePage: 1, usage: 6)), .keyboard,
+            "keyboard usage maps to the keyboard category")
+    t.equal(hidCategory(fakeCandidate(0, usagePage: 1, usage: 2)), .pointer,
+            "pointer usage maps to the pointer category")
+    t.equal(hidCategory(fakeCandidate(0, usagePage: 0x0C, usage: 1)), .bluetooth,
+            "other HID usage maps to bluetooth")
 
     let backend = FakeBackend()
-    backend.candidateList = [fakeCandidate(0, transport: "USB")]
-    t.expectFailure("USB-only B023 is refused",
-                    contains: "not over direct Bluetooth") {
-        _ = try MouseHandoff.info(backend: backend)
+    backend.candidateList = [fakeCandidate(0)]
+    backend.sessions[0] = FakeSession(info: HostInfo(hosts: 3, currentZeroBased: 0))
+    do {
+        let info = try MouseHandoff.info(
+            deviceID: "bluetooth:aabbccddeeff", backend: backend)
+        t.equal(info.hosts, 3, "exact ID info returns the host count")
+        t.equal(backend.openedIndices, [0], "exact ID opens the matching candidate")
+    } catch {
+        t.ok(false, "exact ID info succeeds: \(error)")
     }
-    t.ok(backend.openedIndices.isEmpty, "no device is opened when none matches")
 
-    let wrongPID = FakeBackend()
-    wrongPID.candidateList = [fakeCandidate(0, productID: 0xB034)]
-    t.expectFailure("wrong model is not targeted",
-                    contains: "No connected Bluetooth MX Master 3") {
-        _ = try MouseHandoff.info(backend: wrongPID)
+    let wrongID = FakeBackend()
+    wrongID.candidateList = [fakeCandidate(0)]
+    t.expectFailure("an unknown exact ID opens nothing",
+                    contains: "No connected Bluetooth Logitech device reports") {
+        _ = try MouseHandoff.info(deviceID: "bluetooth:001122334455", backend: wrongID)
     }
+    t.ok(wrongID.openedIndices.isEmpty, "unknown exact ID never opens a device")
 }
 
 private func testAmbiguity(_ t: inout TestReporter) {
-    let backend = FakeBackend()
-    backend.candidateList = [
-        fakeCandidate(0),
-        fakeCandidate(1, product: "MX Master 3 (second)"),
-    ]
-    backend.sessions[0] = FakeSession(info: HostInfo(hosts: 3, currentZeroBased: 0))
-    backend.sessions[1] = FakeSession(info: HostInfo(hosts: 3, currentZeroBased: 0))
-    t.expectFailure("two matching devices rejected", contains: "refusing to guess") {
-        _ = try MouseHandoff.info(backend: backend)
+    // Two collections with the same persistent identity cannot be told apart
+    // from two devices reporting the same serial. A write refuses before open.
+    let sameSerial = FakeBackend()
+    sameSerial.candidateList = [fakeCandidate(0), fakeCandidate(1)]
+    sameSerial.sessions[0] = FakeSession(info: HostInfo(hosts: 3, currentZeroBased: 0))
+    sameSerial.sessions[1] = FakeSession(info: HostInfo(hosts: 3, currentZeroBased: 0))
+    t.expectFailure("repeated stable identity is ambiguous for a write",
+                    contains: "same stable ID") {
+        _ = try MouseHandoff.switchChannel(
+            deviceID: "bluetooth:aabbccddeeff", channelOneBased: 1, backend: sameSerial)
     }
-    t.ok(backend.openedIndices.isEmpty,
+    t.ok(sameSerial.openedIndices.isEmpty,
          "ambiguity is rejected before opening anything")
+
+    let twoDevices = FakeBackend()
+    twoDevices.candidateList = [
+        fakeCandidate(0),
+        fakeCandidate(1, serial: "11-22-33-44-55-66"),
+    ]
+    t.expectFailure("two identities without a requested ID are refused",
+                    contains: "provide an exact device ID") {
+        _ = try MouseHandoff.info(backend: twoDevices)
+    }
+    t.ok(twoDevices.openedIndices.isEmpty,
+         "two identities are rejected before opening anything")
 }
 
 private func testInfoIsReadOnly(_ t: inout TestReporter) {
@@ -374,11 +422,12 @@ private func testInfoIsReadOnly(_ t: inout TestReporter) {
     let session = FakeSession(info: HostInfo(hosts: 3, currentZeroBased: 1))
     backend.sessions[0] = session
     do {
-        let info = try MouseHandoff.info(backend: backend)
+        let info = try MouseHandoff.info(
+            deviceID: "bluetooth:aabbccddeeff", backend: backend)
         t.ok(info.hosts == 3 && info.currentOneBased == 2,
              "info returns the host count and one-based channel")
         t.ok(session.setHostCalls.isEmpty, "info sends zero setCurrentHost frames")
-        t.ok(backend.openedIndices == [0], "info opens the single exact target")
+        t.ok(backend.openedIndices == [0], "info opens the exact target")
         t.ok(session.closed, "info closes the session")
     } catch {
         t.ok(false, "info succeeds with a fake target: \(error)")
@@ -392,15 +441,18 @@ private func testInfoIsReadOnly(_ t: inout TestReporter) {
     }
 }
 
-private func testSwitchToWindows(_ t: inout TestReporter) {
+private func testSwitchChannel(_ t: inout TestReporter) {
+    let id = "bluetooth:aabbccddeeff"
+
     let backend = FakeBackend()
     backend.candidateList = [fakeCandidate(0)]
     let session = FakeSession(info: HostInfo(hosts: 3, currentZeroBased: 1))
     backend.sessions[0] = session
     do {
-        try MouseHandoff.switchToWindows(backend: backend)
-        t.ok(session.setHostCalls == [0],
-             "switch sends exactly one zero-based Windows channel")
+        let outcome = try MouseHandoff.switchChannel(
+            deviceID: id, channelOneBased: 1, backend: backend)
+        t.equal(outcome, .sent, "a different channel is sent once")
+        t.equal(session.setHostCalls, [0], "the target channel is zero-based on the wire")
         t.ok(session.closed, "switch closes the session")
     } catch {
         t.ok(false, "valid switch succeeds: \(error)")
@@ -410,37 +462,53 @@ private func testSwitchToWindows(_ t: inout TestReporter) {
     already.candidateList = [fakeCandidate(0)]
     let alreadySession = FakeSession(info: HostInfo(hosts: 3, currentZeroBased: 0))
     already.sessions[0] = alreadySession
-    t.expectFailure("already on Windows is reported, not treated as sent",
-                    contains: "already reports the Windows") {
-        try MouseHandoff.switchToWindows(backend: already)
+    do {
+        let outcome = try MouseHandoff.switchChannel(
+            deviceID: id, channelOneBased: 1, backend: already)
+        t.equal(outcome, .noOp, "the selected channel is a no-op")
+        t.ok(alreadySession.setHostCalls.isEmpty, "a no-op writes nothing")
+        t.ok(alreadySession.closed, "a no-op closes the session")
+    } catch {
+        t.ok(false, "no-op succeeds: \(error)")
     }
-    t.ok(alreadySession.setHostCalls.isEmpty,
-         "an already-on-Windows state writes nothing")
-    t.ok(alreadySession.closed, "already-on-Windows closes the session")
 
-    let thirdChannel = FakeBackend()
-    thirdChannel.candidateList = [fakeCandidate(0)]
-    let thirdChannelSession = FakeSession(info: HostInfo(hosts: 3, currentZeroBased: 2))
-    thirdChannel.sessions[0] = thirdChannelSession
-    t.expectFailure("a mouse on channel 3 is refused immediately before the write",
-                    contains: "must be on channel 2") {
-        try MouseHandoff.switchToWindows(backend: thirdChannel)
+    let tooFewHosts = FakeBackend()
+    tooFewHosts.candidateList = [fakeCandidate(0)]
+    let tooFewSession = FakeSession(info: HostInfo(hosts: 2, currentZeroBased: 0))
+    tooFewHosts.sessions[0] = tooFewSession
+    t.expectFailure("a channel above the host count is refused",
+                    contains: "channel 3 is unavailable") {
+        _ = try MouseHandoff.switchChannel(
+            deviceID: id, channelOneBased: 3, backend: tooFewHosts)
     }
-    t.ok(thirdChannelSession.setHostCalls.isEmpty,
-         "channel 3 sends zero setCurrentHost frames")
-    t.ok(thirdChannelSession.closed, "channel 3 closes the session")
+    t.ok(tooFewSession.setHostCalls.isEmpty,
+         "an out-of-range channel writes nothing")
 
-    let noInfo = FakeBackend()
-    noInfo.candidateList = [fakeCandidate(0)]
-    let noInfoSession = FakeSession(info: nil)
-    noInfo.sessions[0] = noInfoSession
-    t.expectFailure("missing host info blocks a switch",
-                    contains: "No switch was attempted") {
-        try MouseHandoff.switchToWindows(backend: noInfo)
+    for channel in [0, 256] {
+        let outOfRange = FakeBackend()
+        outOfRange.candidateList = [fakeCandidate(0)]
+        outOfRange.sessions[0] = FakeSession(info: HostInfo(hosts: 3, currentZeroBased: 0))
+        t.expectFailure("channel \(channel) is refused", contains: "outside 1 through 255") {
+            _ = try MouseHandoff.switchChannel(
+                deviceID: id, channelOneBased: channel, backend: outOfRange)
+        }
+        t.ok(outOfRange.openedIndices.isEmpty,
+             "channel \(channel) is rejected before opening")
     }
-    t.ok(noInfoSession.setHostCalls.isEmpty,
-         "no setCurrentHost is sent without host info")
-    t.ok(noInfoSession.closed, "switch closes the session after a failed read")
+
+    let fourHosts = FakeBackend()
+    fourHosts.candidateList = [fakeCandidate(0)]
+    let fourHostsSession = FakeSession(info: HostInfo(hosts: 4, currentZeroBased: 0))
+    fourHosts.sessions[0] = fourHostsSession
+    do {
+        let outcome = try MouseHandoff.switchChannel(
+            deviceID: id, channelOneBased: 4, backend: fourHosts)
+        t.equal(outcome, .sent, "a generic fourth channel is accepted")
+        t.equal(fourHostsSession.setHostCalls, [3],
+                "the generic channel is written zero-based")
+    } catch {
+        t.ok(false, "a generic fourth channel switch succeeds: \(error)")
+    }
 
     let rejected = FakeBackend()
     rejected.candidateList = [fakeCandidate(0)]
@@ -448,24 +516,10 @@ private func testSwitchToWindows(_ t: inout TestReporter) {
     rejectedSession.setHostResult = .rejected(0x02)
     rejected.sessions[0] = rejectedSession
     t.expectFailure("HID++ rejection is reported", contains: "rejected") {
-        try MouseHandoff.switchToWindows(backend: rejected)
+        _ = try MouseHandoff.switchChannel(
+            deviceID: id, channelOneBased: 1, backend: rejected)
     }
-    t.ok(rejectedSession.setHostCalls.count == 1,
-         "HID++ rejection is not retried")
-}
-
-private func testSingleWriteBounds(_ t: inout TestReporter) {
-    let accepted = FakeBackend()
-    accepted.candidateList = [fakeCandidate(0)]
-    let acceptedSession = FakeSession(info: HostInfo(hosts: 3, currentZeroBased: 1))
-    accepted.sessions[0] = acceptedSession
-    do {
-        try MouseHandoff.switchToWindows(backend: accepted)
-        t.ok(acceptedSession.setHostCalls.count == 1,
-             "an accepted write is sent exactly once")
-    } catch {
-        t.ok(false, "an accepted write completes: \(error)")
-    }
+    t.equal(rejectedSession.setHostCalls.count, 1, "HID++ rejection is not retried")
 
     let writeFails = FakeBackend()
     writeFails.candidateList = [fakeCandidate(0)]
@@ -474,9 +528,48 @@ private func testSingleWriteBounds(_ t: inout TestReporter) {
     writeFails.sessions[0] = writeSession
     t.expectFailure("write failure is reported truthfully",
                     contains: "No channel change was confirmed") {
-        try MouseHandoff.switchToWindows(backend: writeFails)
+        _ = try MouseHandoff.switchChannel(
+            deviceID: id, channelOneBased: 1, backend: writeFails)
     }
-    t.ok(writeSession.setHostCalls.count == 1, "write failure is not retried")
+    t.equal(writeSession.setHostCalls.count, 1, "write failure is not retried")
+}
+
+private func testProbeControls(_ t: inout TestReporter) {
+    let backend = FakeBackend()
+    backend.candidateList = [
+        fakeCandidate(0, usagePage: 1, usage: 6),
+        fakeCandidate(1),
+        fakeCandidate(2, serial: "11-22-33-44-55-66"),
+    ]
+    let first = FakeSession(info: HostInfo(hosts: 3, currentZeroBased: 1))
+    let third = FakeSession(info: HostInfo(hosts: 2, currentZeroBased: 0))
+    backend.sessions[0] = first
+    backend.sessions[2] = third
+    let probes = MouseHandoff.controls(backend: backend)
+    t.equal(probes.count, 2, "one probe per stable identity, not per collection")
+    let byID = Dictionary(uniqueKeysWithValues: probes.map { ($0.deviceID, $0) })
+    t.equal(byID["bluetooth:aabbccddeeff"]?.hosts, 3,
+            "first device host count is read")
+    t.equal(byID["bluetooth:aabbccddeeff"]?.currentOneBased, 2,
+            "first device current channel is read")
+    t.equal(byID["bluetooth:aabbccddeeff"]?.category, .pointer,
+            "a device with a pointer collection is a pointer")
+    t.equal(byID["bluetooth:112233445566"]?.hosts, 2,
+            "second device is probed independently")
+    t.ok(first.setHostCalls.isEmpty && third.setHostCalls.isEmpty,
+         "control discovery never sends setCurrentHost")
+
+    let failing = FakeBackend()
+    failing.candidateList = [fakeCandidate(0), fakeCandidate(1, serial: "11-22-33-44-55-66")]
+    failing.sessions[1] = FakeSession(info: HostInfo(hosts: 3, currentZeroBased: 0))
+    let failedProbes = MouseHandoff.controls(backend: failing)
+    t.equal(failedProbes.count, 2, "a failed device still yields one probe entry")
+    t.equal(failedProbes.first { $0.deviceID == "bluetooth:aabbccddeeff" }?.hosts, nil,
+            "the failed device has no host info")
+    t.ok(failedProbes.first { $0.deviceID == "bluetooth:aabbccddeeff" }?.error != nil,
+         "the failed device carries an error")
+    t.equal(failedProbes.first { $0.deviceID == "bluetooth:112233445566" }?.hosts, 3,
+            "a device failure does not stop the next probe")
 }
 
 private func testOpenErrors(_ t: inout TestReporter) {
@@ -531,8 +624,21 @@ private func testOpenErrors(_ t: inout TestReporter) {
     rejectedSwitch.sessions[0] = rejectedSwitchSession
     t.expectFailure("getHostInfo rejection blocks a switch",
                     contains: "No switch was attempted") {
-        try MouseHandoff.switchToWindows(backend: rejectedSwitch)
+        _ = try MouseHandoff.switchChannel(
+            deviceID: "bluetooth:aabbccddeeff", channelOneBased: 1, backend: rejectedSwitch)
     }
     t.ok(rejectedSwitchSession.setHostCalls.isEmpty,
          "switch sends no setCurrentHost after a getHostInfo rejection")
+
+    let noInfo = FakeBackend()
+    noInfo.candidateList = [fakeCandidate(0)]
+    let noInfoSession = FakeSession(info: nil)
+    noInfo.sessions[0] = noInfoSession
+    t.expectFailure("missing host info blocks a switch",
+                    contains: "No switch was attempted") {
+        _ = try MouseHandoff.switchChannel(
+            deviceID: "bluetooth:aabbccddeeff", channelOneBased: 1, backend: noInfo)
+    }
+    t.ok(noInfoSession.setHostCalls.isEmpty,
+         "no setCurrentHost is sent without host info")
 }

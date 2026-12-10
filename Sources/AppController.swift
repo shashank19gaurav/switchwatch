@@ -7,12 +7,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
     private let statusItem: NSStatusItem
     private let menu = NSMenu()
     private let hardwareQueue = DispatchQueue(label: "desk-handoff.commands")
-    private let scanQueue = DispatchQueue(label: "desk-handoff.peripherals")
-    private let hardware: HandoffHardware
+    private let scanQueue = DispatchQueue(label: "desk-handoff.inventory")
+    private let controlsQueue = DispatchQueue(label: "desk-handoff.controls")
+    private let displayQueue = DispatchQueue(label: "desk-handoff.displays")
+    private let hardware: DeviceHardware
+    private let executor: ProfileExecutor
 
     private var pollTimer: Timer?
     private var scanInFlight = false
     private var scanGeneration = 0
+    private var displayScanInFlight = false
+    private var cachedDisplays: [DeskDevice] = []
     private var busy = false
 
     private var config: Config?
@@ -20,6 +25,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
     private var engine: MonitorEngine?
     private var lastReport: HandoffReport?
     private var lastReportTitle: String?
+    private var cachedControls: [DeviceControl] = []
+    private var controlsInFlight = false
+    private var controlsGeneration = 0
 
     private var notificationStatus: UNAuthorizationStatus = .notDetermined
     private var notificationRefresh = NotificationSettingsRefresh()
@@ -28,7 +36,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
 
     override init() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        hardware = HandoffHardware.live()
+        hardware = DeviceHardware()
+        executor = ProfileExecutor(hardware: hardware)
         super.init()
     }
 
@@ -66,20 +75,32 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
         pollTimer?.invalidate()
         pollTimer = nil
         scanGeneration += 1
+        controlsGeneration += 1
         scanInFlight = false
+        controlsInFlight = false
         do {
             let loaded = try ConfigLoader.load()
             config = loaded
             configError = nil
-            // Only roles with a valid configured identity are monitored;
-            // invalid ones are reported from roleIssues in the menu.
-            let roles = PeripheralRole.allCases.filter { loaded.peripherals.byRole[$0] != nil }
             engine = MonitorEngine(
-                roles: roles,
                 timing: MonitorTiming(),
                 start: Date())
             startPolling()
+            refreshControls()
+        } catch ConfigIssue.missingFile {
+            // First run: start from an empty in-memory config so Settings
+            // can create the first profile. Nothing is written until an
+            // explicit save; the missing-file hint stays in the status.
+            config = Config()
+            configError = "No config yet — open Settings to create your first profile."
+            engine = MonitorEngine(
+                timing: MonitorTiming(),
+                start: Date())
+            startPolling()
+            refreshControls()
         } catch {
+            // Malformed or unreadable file: keep the error visible and
+            // Settings disabled until the file is fixed and reloaded.
             config = nil
             engine = nil
             configError = AppText.describe(error)
@@ -98,22 +119,30 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
         poll()
     }
 
-    /// Peripheral sampling runs on its own serial queue, independent of the
-    /// command queue, so it keeps observing devices while a handoff runs.
+    /// Inventory runs on its own serial queue so it keeps observing devices
+    /// while a command runs.
     private func poll() {
         guard config != nil, engine != nil else { return }
         updateEngine { $0.tick(at: Date()) }
+        if !displayScanInFlight {
+            displayScanInFlight = true
+            displayQueue.async {
+                let displays = self.hardware.displays()
+                DispatchQueue.main.async {
+                    self.cachedDisplays = displays
+                    self.displayScanInFlight = false
+                }
+            }
+        }
         guard !scanInFlight else { return }
-        guard let expected = config?.peripherals.byRole else { return }
         scanInFlight = true
         let generation = scanGeneration
+        let prefs = config?.alertPreferences ?? [:]
         scanQueue.async {
-            // Sampled on this queue so the engine can tell whether the scan
-            // observed the mouse after the handoff command returned.
             let sampledAt = Date()
-            let result: Result<[PeripheralRole: String], Error>
+            let result: Result<[DeskDevice], Error>
             do {
-                result = .success(try Peripherals.snapshot(expected: expected))
+                result = .success(try self.hardware.peripherals())
             } catch {
                 result = .failure(error)
             }
@@ -122,11 +151,33 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
                 self.scanInFlight = false
                 let now = Date()
                 switch result {
-                case .success(let names):
-                    self.updateEngine { $0.scanSucceeded(names, startedAt: sampledAt, at: now) }
+                case .success(let devices):
+                    // Pass the stored preferences verbatim; the engine
+                    // resolves category defaults itself. Resolving here
+                    // would drop preferences for absent devices and could
+                    // overwrite a toggle changed while the scan ran.
+                    let currentPrefs = self.config?.alertPreferences ?? prefs
+                    self.updateEngine {
+                        $0.scanSucceeded(devices + self.cachedDisplays, alerts: currentPrefs, startedAt: sampledAt, at: now)
+                    }
                 case .failure(let error):
                     self.updateEngine { $0.scanFailed(AppText.describe(error), at: now) }
                 }
+            }
+        }
+    }
+
+    private func refreshControls() {
+        guard config != nil, !controlsInFlight else { return }
+        controlsInFlight = true
+        let generation = controlsGeneration
+        controlsQueue.async {
+            let controls = self.hardware.controls()
+            DispatchQueue.main.async {
+                guard generation == self.controlsGeneration else { return }
+                self.controlsInFlight = false
+                self.cachedControls = controls
+                self.refreshUI()
             }
         }
     }
@@ -139,81 +190,94 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
         refreshUI()
     }
 
-    // MARK: - Shared handoff action
+    // MARK: - Commands
 
-    private func handoffBlockers() -> [String] {
+    private func commandBlockers() -> [String] {
         HandoffGate.blockers(
             busy: busy,
             configError: configError,
-            config: config,
             phase: engine?.phase)
     }
 
-    /// The combined menu action. Gating, entering the Switching state, and the
-    /// no-overlap guard all happen on the main thread before any hardware work
-    /// is dispatched.
-    private func performHandoff() {
+    /// True while a run is executing, so no other command may replace its
+    /// report or overlap its writes.
+    private var commandRunning: Bool { busy }
+
+    /// Runs one profile on the shared guard. Preflight happens inside the
+    /// executor against a fresh control scan before the first write.
+    @objc private func runProfile(_ sender: NSMenuItem) {
         guard Thread.isMainThread else {
-            DispatchQueue.main.async { [weak self] in self?.performHandoff() }
+            DispatchQueue.main.async { [weak self] in self?.runProfile(sender) }
             return
         }
-        guard handoffBlockers().isEmpty, let config = config else { return }
+        guard commandBlockers().isEmpty,
+              let profileID = sender.representedObject as? String,
+              let profile = config?.profiles.first(where: { $0.id.uuidString == profileID }) else { return }
         busy = true
         lastReport = nil
-        lastReportTitle = "Switch to Windows"
-        updateEngine { $0.beginSwitch(at: Date()) }
-        let workflow = HandoffWorkflow(config: config, hardware: hardware)
+        lastReportTitle = profile.system
+        updateEngine { $0.beginSwitch(expectedDepartures: Set(profile.expectedDepartures), at: Date()) }
+        let executor = self.executor
         hardwareQueue.async {
-            let report = workflow.runCombined()
+            let report = executor.run(profile: profile)
             let finishedAt = Date()
             DispatchQueue.main.async {
-                self.finish(
-                    report: report,
-                    title: "Switch to Windows",
-                    combined: true,
-                    finishedAt: finishedAt)
+                self.finish(report: report, title: profile.system, profile: profile, finishedAt: finishedAt)
             }
         }
     }
 
-    private func finish(report: HandoffReport, title: String, combined: Bool, finishedAt: Date = Date()) {
+    /// Runs one menu step (a monitor input or a Logitech channel) through
+    /// the same executor and guard. Suppresses nothing by itself.
+    @objc private func runStep(_ sender: NSMenuItem) {
+        guard Thread.isMainThread, commandBlockers().isEmpty,
+              let step = sender.representedObject as? SwitchStep else { return }
+        busy = true
+        lastReport = nil
+        lastReportTitle = stepTitle(step)
+        updateEngine { $0.beginSingleStep(at: Date()) }
+        let executor = self.executor
+        hardwareQueue.async {
+            let report = executor.run(step: step)
+            let finishedAt = Date()
+            DispatchQueue.main.async {
+                self.finish(report: report, title: self.stepTitle(step), profile: nil, finishedAt: finishedAt)
+            }
+        }
+    }
+
+    private func stepTitle(_ step: SwitchStep) -> String {
+        if let control = cachedControls.first(where: {
+            $0.device.id == step.deviceID && $0.kind == step.kind
+        }), let value = step.value,
+           let choice = control.choices.first(where: { $0.value == value }) {
+            return "\(control.device.name): \(choice.name)"
+        }
+        return step.deviceID
+    }
+
+    private func finish(
+        report: HandoffReport,
+        title: String,
+        profile: SwitchProfile?,
+        finishedAt: Date = Date()
+    ) {
         busy = false
         lastReport = report
         lastReportTitle = title
-        if combined {
-            if report.mouseCommandSent {
-                updateEngine { $0.switchSucceeded(at: finishedAt) }
-            } else {
-                updateEngine { $0.switchFailed(at: Date()) }
-            }
+        // Away suppression is driven by the profile's expected departures:
+        // a display-only profile that expects devices to leave still
+        // awaits them, and a pointer command with nothing expected to
+        // leave never waits for a departure that cannot be confirmed.
+        let expected = Set(profile?.expectedDepartures ?? [])
+        if !report.commandSent {
+            updateEngine { $0.switchFailed(at: Date()) }
+        } else if !expected.isEmpty {
+            updateEngine { $0.switchSucceeded(at: finishedAt) }
+        } else {
+            updateEngine { $0.resumeMonitoring(at: Date()) }
         }
         refreshUI()
-    }
-
-    @objc private func switchToWindows() {
-        performHandoff()
-    }
-
-    /// True while the combined handoff can still append its departure result
-    /// to the last report, so no other command may replace that report.
-    private var handoffInProgress: Bool {
-        engine?.phase.isHandoffInProgress ?? false
-    }
-
-    @objc private func setDisplayInput(_ sender: NSMenuItem) {
-        guard !busy, !handoffInProgress, let config = config, configError == nil,
-              let rawRole = sender.representedObject as? String,
-              let role = DisplayRole(rawValue: rawRole),
-              let source = HandoffInput(rawValue: sender.tag) else { return }
-        busy = true
-        let displayName = config.display(role)?.name ?? role.rawValue
-        let workflow = HandoffWorkflow(config: config, hardware: hardware)
-        hardwareQueue.async {
-            let report = workflow.setInput(role: role, source: source)
-            DispatchQueue.main.async {
-                self.finish(report: report, title: "\(displayName) → \(source.title)", combined: false)
-            }
-        }
     }
 
     @objc private func resumeMonitoring() {
@@ -255,32 +319,26 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
     private func emit(_ effects: [MonitorEffect]) {
         for effect in effects {
             switch effect {
-            case .notifyMissing(let role, let name):
-                let roleTitle = AppText.roleTitle(role)
-                let detail = name == roleTitle
-                    ? "\(roleTitle) is missing on this Mac."
-                    : "\(roleTitle) (\(name)) is missing on this Mac."
-                guard let attempt = engine?.alertAttempt(for: role) else { continue }
+            case .notifyMissing(let id, let name):
+                let title = engine?.devices[id]?.name ?? name
+                guard let attempt = engine?.alertAttempt(for: id) else { continue }
                 post(
                     title: "Device missing",
-                    body: detail + " If you switched computers, choose Resume Monitoring when you return.",
+                    body: "\(title) is missing on this Mac. If you switched computers, choose Resume Monitoring when you return.",
                     completion: { [weak self] error in
                         guard let error = error as? UNError, error.code == .notificationsNotAllowed else { return }
                         DispatchQueue.main.async { [weak self] in
-                            self?.engine?.notificationDenied(for: role, attempt: attempt)
+                            self?.engine?.notificationDenied(for: id, attempt: attempt)
                             self?.refreshNotificationStatus()
                         }
                     })
-            case .notifyUnconfirmedHandoff:
-                let timeout = engine?.timing.departureTimeout ?? 12
+            case .notifyUnconfirmedDeparture(let detail):
                 if let report = lastReport {
                     lastReport = HandoffReporting.appendingUnconfirmedDeparture(
                         to: report,
-                        timeout: timeout)
+                        timeout: engine?.timing.departureTimeout ?? 12)
                 }
-                post(
-                    title: "Handoff unconfirmed",
-                    body: "Mouse departure was not confirmed within \(Int(timeout)) seconds. Check the mouse Easy-Switch channel.")
+                post(title: "Departure unconfirmed", body: detail)
             }
         }
     }
@@ -325,10 +383,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
         }
     }
 
-    // MARK: - Config folder
+    // MARK: - Config folder and settings
 
     @objc private func reloadConfiguration() {
-        guard !busy, !handoffInProgress else { return }
+        guard !busy else { return }
         loadConfig()
         refreshUI()
     }
@@ -337,6 +395,56 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
         let folder = ConfigLoader.defaultURL.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         NSWorkspace.shared.open(folder)
+    }
+
+    @objc private func openSettings() {
+        let profiles = config?.profiles ?? []
+        let controls = cachedControls
+        let devices = engine.map { Array($0.devices.values) } ?? []
+        SettingsWindowController.show(
+            profiles: profiles, controls: controls, devices: devices
+        ) { [weak self] saved in
+            self?.saveProfiles(saved)
+        }
+    }
+
+    private func saveProfiles(_ profiles: [SwitchProfile]) {
+        guard var current = config else { return }
+        current.profiles = profiles
+        do {
+            try ConfigLoader.validate(current)
+            try ConfigLoader.save(current)
+            config = current
+            configError = nil
+        } catch {
+            configError = AppText.describe(error)
+        }
+        refreshUI()
+    }
+
+    @objc private func toggleAlert(_ sender: NSMenuItem) {
+        guard var current = config,
+              let deviceID = sender.representedObject as? String,
+              let device = engine?.devices[deviceID] else { return }
+        let enabled = !(current.alertPreferences[deviceID] ?? device.category.defaultNotify)
+        current.alertPreferences[deviceID] = enabled
+        do {
+            try ConfigLoader.validate(current)
+            try ConfigLoader.save(current)
+            config = current
+            // Re-resolve every known device's switch at once.
+            if var engine = engine {
+                for (id, known) in engine.devices {
+                    engine.setAlertsEnabled(
+                        current.alertPreferences[id] ?? known.category.defaultNotify,
+                        for: id)
+                }
+                self.engine = engine
+            }
+        } catch {
+            configError = AppText.describe(error)
+        }
+        refreshUI()
     }
 
     @objc private func quit() {
@@ -348,12 +456,97 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
     func menuNeedsUpdate(_ menu: NSMenu) {
         // Pick up authorization granted in System Settings while running.
         refreshNotificationStatus()
+        refreshControls()
         rebuildMenu()
     }
 
     private func rebuildMenu() {
         menu.removeAllItems()
 
+        // 1. Profiles, first — before status and the last report.
+        let blockers = commandBlockers()
+        if let profiles = config?.profiles, configError == nil, !profiles.isEmpty {
+            for profile in profiles {
+                let item = NSMenuItem(
+                    title: profile.system,
+                    action: #selector(runProfile(_:)),
+                    keyEquivalent: "")
+                item.target = self
+                item.representedObject = profile.id.uuidString
+                let unresolved = profile.steps.contains { $0.value == nil }
+                item.isEnabled = blockers.isEmpty && !unresolved
+                if unresolved {
+                    item.toolTip = "A step has no value chosen; set it in Settings."
+                } else if !blockers.isEmpty {
+                    item.toolTip = blockers.joined(separator: "; ")
+                }
+                menu.addItem(item)
+            }
+        } else if configError == nil {
+            let item = NSMenuItem(title: "No profiles yet — open Settings", action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            menu.addItem(item)
+        }
+
+        // 2. Scannable controls immediately after profiles: monitors,
+        // then Logitech devices.
+        let monitors = cachedControls.filter { $0.kind == .displayInput }
+        let logitechs = cachedControls.filter { $0.kind == .logitechChannel }
+        for control in monitors { addControlSubmenu(control, blockers: blockers) }
+        for control in logitechs { addControlSubmenu(control, blockers: blockers) }
+        if monitors.isEmpty && logitechs.isEmpty && configError == nil {
+            let item = NSMenuItem(title: "No switchable devices detected", action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            menu.addItem(item)
+        }
+
+        // 3. Devices with per-device alert toggles.
+        menu.addItem(.separator())
+        if let engine = engine, !engine.devices.isEmpty {
+            if let scanError = engine.scanError {
+                let item = NSMenuItem(title: "Scan error: \(scanError)", action: nil, keyEquivalent: "")
+                item.isEnabled = false
+                menu.addItem(item)
+            }
+            let sorted = engine.devices.values.sorted { $0.name < $1.name }
+            for device in sorted {
+                let present = engine.presentIDs.contains(device.id)
+                let title = present ? device.name : "\(device.name) (missing)"
+                let item = NSMenuItem(
+                    title: title,
+                    action: #selector(toggleAlert(_:)),
+                    keyEquivalent: "")
+                item.target = self
+                item.representedObject = device.id
+                item.state = engine.alertEnabled(for: device.id) ? .on : .off
+                if let image = NSImage(
+                    systemSymbolName: device.category.symbol,
+                    accessibilityDescription: nil) {
+                    item.image = image
+                }
+                item.toolTip = "Alert when \(device.name) goes missing"
+                menu.addItem(item)
+            }
+        } else if configError != nil {
+            let item = NSMenuItem(title: "Configuration unavailable", action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            menu.addItem(item)
+        } else {
+            let item = NSMenuItem(title: "Discovering devices…", action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            menu.addItem(item)
+        }
+
+        let resume = NSMenuItem(
+            title: "Resume Monitoring",
+            action: #selector(resumeMonitoring),
+            keyEquivalent: "")
+        resume.target = self
+        resume.isEnabled = engine?.phase.isAway == true
+        menu.addItem(resume)
+
+        // Status and the last report sit below the actionable rows.
+        menu.addItem(.separator())
         let status = NSMenuItem(title: statusLine(), action: nil, keyEquivalent: "")
         status.isEnabled = false
         status.toolTip = statusLine()
@@ -383,95 +576,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
 
         menu.addItem(.separator())
 
-        let blockers = handoffBlockers()
-        let switchItem = NSMenuItem(
-            title: "Switch to Windows",
-            action: #selector(switchToWindows),
-            keyEquivalent: "")
-        switchItem.target = self
-        switchItem.isEnabled = blockers.isEmpty
-        if !blockers.isEmpty {
-            switchItem.toolTip = blockers.joined(separator: "; ")
-        }
-        menu.addItem(switchItem)
-        if let firstBlocker = blockers.first {
-            let hint = NSMenuItem(title: firstBlocker, action: nil, keyEquivalent: "")
-            hint.isEnabled = false
-            menu.addItem(hint)
-        }
-
-        let displaysItem = NSMenuItem(title: "Displays", action: nil, keyEquivalent: "")
-        let displaysMenu = NSMenu()
-        displaysMenu.autoenablesItems = false
-        if let config = config, configError == nil {
-            for role in DisplayRole.allCases {
-                guard let display = config.display(role) else { continue }
-                let displayItem = NSMenuItem(title: display.name, action: nil, keyEquivalent: "")
-                let inputsMenu = NSMenu()
-                inputsMenu.autoenablesItems = false
-                for source in HandoffInput.allCases {
-                    let inputItem = NSMenuItem(
-                        title: source.title,
-                        action: #selector(setDisplayInput(_:)),
-                        keyEquivalent: "")
-                    inputItem.target = self
-                    inputItem.tag = source.rawValue
-                    inputItem.representedObject = role.rawValue
-                    inputItem.isEnabled = !busy && !handoffInProgress
-                    inputsMenu.addItem(inputItem)
-                }
-                displayItem.submenu = inputsMenu
-                displaysMenu.addItem(displayItem)
-            }
-        } else {
-            let item = NSMenuItem(title: "Configuration unavailable", action: nil, keyEquivalent: "")
-            item.isEnabled = false
-            displaysMenu.addItem(item)
-        }
-        displaysItem.submenu = displaysMenu
-        menu.addItem(displaysItem)
-
-        menu.addItem(.separator())
-
-        if let config = config, configError == nil {
-            for role in PeripheralRole.allCases {
-                let title: String
-                if let issue = config.peripherals.roleIssues[role] {
-                    title = "\(AppText.roleTitle(role)): \(issue)"
-                } else if let engine = engine {
-                    let name = engine.lastNames[role]
-                    if engine.presence[role] == true {
-                        title = "\(AppText.roleTitle(role)): \(name ?? "present")"
-                    } else if let name = name {
-                        title = "\(AppText.roleTitle(role)): \(name) (missing)"
-                    } else if engine.scanError != nil {
-                        title = "\(AppText.roleTitle(role)): not seen (scan failed)"
-                    } else {
-                        title = "\(AppText.roleTitle(role)): missing"
-                    }
-                } else {
-                    title = "\(AppText.roleTitle(role)): starting"
-                }
-                let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-                item.isEnabled = false
-                menu.addItem(item)
-            }
-            if let scanError = engine?.scanError {
-                let item = NSMenuItem(title: "Scan error: \(scanError)", action: nil, keyEquivalent: "")
-                item.isEnabled = false
-                menu.addItem(item)
-            }
-        }
-
-        let resume = NSMenuItem(
-            title: "Resume Monitoring",
-            action: #selector(resumeMonitoring),
-            keyEquivalent: "")
-        resume.target = self
-        resume.isEnabled = engine?.phase.isAway == true
-        menu.addItem(resume)
-
-        menu.addItem(.separator())
+        // 4. Settings last, above the app utilities. Enabled on first run
+        // (missing file -> empty in-memory config) so a profile can be
+        // created; disabled only for a malformed file.
+        let settings = NSMenuItem(
+            title: "Settings…",
+            action: #selector(openSettings),
+            keyEquivalent: ",")
+        settings.target = self
+        settings.isEnabled = config != nil && !busy
+        menu.addItem(settings)
 
         if #available(macOS 13.0, *) {
             if SMAppService.mainApp.status == .requiresApproval {
@@ -506,7 +620,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
             action: #selector(reloadConfiguration),
             keyEquivalent: "")
         reload.target = self
-        reload.isEnabled = !busy && !handoffInProgress
+        reload.isEnabled = !busy
         menu.addItem(reload)
 
         let folder = NSMenuItem(
@@ -524,6 +638,31 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
             keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
+    }
+
+    private func addControlSubmenu(_ control: DeviceControl, blockers: [String]) {
+        let item = NSMenuItem(title: control.device.name, action: nil, keyEquivalent: "")
+        let submenu = NSMenu()
+        submenu.autoenablesItems = false
+        for choice in control.choices {
+            let choiceItem = NSMenuItem(
+                title: choice.name,
+                action: #selector(runStep(_:)),
+                keyEquivalent: "")
+            choiceItem.target = self
+            choiceItem.representedObject = SwitchStep(
+                deviceID: control.device.id,
+                kind: control.kind,
+                value: choice.value)
+            choiceItem.state = control.current == choice.value ? .on : .off
+            choiceItem.isEnabled = blockers.isEmpty
+            if !blockers.isEmpty {
+                choiceItem.toolTip = blockers.joined(separator: "; ")
+            }
+            submenu.addItem(choiceItem)
+        }
+        item.submenu = submenu
+        menu.addItem(item)
     }
 
     private func configureNotificationsItem(_ item: NSMenuItem) {
@@ -581,18 +720,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
             description = "Desk Handoff: device missing"
         case .switching:
             symbol = "arrow.left.arrow.right"
-            description = "Desk Handoff: switching to Windows"
+            description = "Desk Handoff: switching"
         case .awaiting:
             symbol = "arrow.right.circle"
-            description = "Desk Handoff: awaiting mouse departure"
+            description = "Desk Handoff: awaiting departure"
         case .away:
             symbol = "moon.fill"
-            description = "Desk Handoff: away on Windows"
+            description = "Desk Handoff: away"
         case .scanError:
             symbol = "exclamationmark.circle"
             description = configError != nil
                 ? "Desk Handoff: configuration error"
-                : "Desk Handoff: peripheral scan failed"
+                : "Desk Handoff: scan failed"
         }
         let image = NSImage(systemSymbolName: symbol, accessibilityDescription: description)
         image?.isTemplate = true

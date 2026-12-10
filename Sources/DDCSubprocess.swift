@@ -11,14 +11,40 @@ enum DDCServiceError: LocalizedError {
     }
 }
 
+/// Runs DDC work in a bounded child of the signed executable. `displays` and
+/// `displayIdentities` are read-only; `setInput` sends at most one change.
 struct DDCService {
     let executable: URL
     let runner: ProcessRunning
     private static let timeout: TimeInterval = 15
 
+    init(
+        executable: URL = ChildProcess.executable,
+        runner: ProcessRunning = LiveProcessRunner()
+    ) {
+        self.executable = executable
+        self.runner = runner
+    }
+
+    /// Every external display with an EDID serial, for config matching.
     func displays() throws -> [Display] {
-        let output = try read(["--ddc-displays"])
-        return try JSONDecoder().decode([Display].self, from: Data(output.utf8))
+        try displayIdentities().compactMap { identity in
+            guard let serial = identity.serial else { return nil }
+            return Display(serial: serial, name: identity.name ?? "Unknown Display")
+        }
+    }
+
+    /// Every external display proxy, including inventory-only identities.
+    func displayIdentities() throws -> [DisplayIdentity] {
+        let output = try read(["--hardware-displays"])
+        return try decode([DisplayIdentity].self, from: output, context: "display inventory")
+    }
+
+    /// Capability and current-input probes for every display. Per-display
+    /// failures are carried in each record; only a failed scan throws.
+    func controlProbes() throws -> [DisplayControlProbe] {
+        let output = try read(["--hardware-controls"])
+        return try decode([DisplayControlProbe].self, from: output, context: "display controls")
     }
 
     func readInput(serial: String) throws -> UInt16 {
@@ -34,30 +60,62 @@ struct DDCService {
         do {
             output = try run(["--ddc-set", serial, String(input)])
         } catch ProcessRunError.timedOut(let seconds) {
-            throw DDCServiceError.unverified("DDC helper timed out after \(Int(seconds)) seconds")
+            throw DDCServiceError.unverified(
+                "DDC helper timed out after \(Int(seconds)) seconds; the write may have been sent.")
+        } catch {
+            throw DDCServiceError.childFailed("\(error)")
         }
         let detail = output.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
         switch output.status {
-        case 0 where output.stdout == "verified\n": return
-        case 1 where detail.hasPrefix("DDC error: "), 2 where detail.hasPrefix("DDC error: "):
-            throw DDCServiceError.childFailed(detail)
+        case 0 where output.stdout == "verified\n":
+            return
+        case 3:
+            throw DDCServiceError.unverified(
+                detail.isEmpty ? "No verification from DDC helper" : detail)
+        case 1, 2:
+            throw DDCServiceError.childFailed(
+                detail.isEmpty ? "DDC helper exited \(output.status)" : detail)
         default:
-            throw DDCServiceError.unverified(detail.isEmpty ? "No verification from DDC helper" : detail)
+            throw DDCServiceError.unverified(
+                detail.isEmpty ? "No verification from DDC helper" : detail)
         }
     }
 
     private func read(_ arguments: [String]) throws -> String {
-        let output = try run(arguments)
+        let output: ProcessOutput
+        do {
+            output = try run(arguments)
+        } catch ProcessRunError.timedOut(let seconds) {
+            throw DDCServiceError.childFailed(
+                "DDC helper timed out after \(Int(seconds)) seconds")
+        } catch {
+            throw DDCServiceError.childFailed("\(error)")
+        }
         guard output.status == 0 else {
             let detail = output.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-            throw DDCServiceError.childFailed(detail.isEmpty ? "DDC helper exited \(output.status)" : detail)
+            throw DDCServiceError.childFailed(
+                detail.isEmpty ? "DDC helper exited \(output.status)" : detail)
         }
         return output.stdout
     }
 
     private func run(_ arguments: [String]) throws -> ProcessOutput {
-        guard !arguments.contains(where: { $0.utf8.contains(0) }) else { throw DDCError.invalidSerial }
+        guard !arguments.contains(where: { $0.utf8.contains(0) }) else {
+            throw DDCError.invalidSerial
+        }
         return try runner.run(executable: executable, arguments: arguments, timeout: Self.timeout)
+    }
+
+    private func decode<T: Decodable>(
+        _ type: T.Type,
+        from output: String,
+        context: String
+    ) throws -> T {
+        do {
+            return try JSONDecoder().decode(type, from: Data(output.utf8))
+        } catch {
+            throw DDCServiceError.childFailed("Invalid \(context) output from DDC helper")
+        }
     }
 }
 

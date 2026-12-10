@@ -22,6 +22,10 @@ struct TestReporter {
         failed += 1
         print("FAIL - \(label)")
     }
+
+    mutating func equal<T: Equatable>(_ actual: T, _ expected: T, _ label: String) {
+        ok(actual == expected, "\(label) — got \(actual), expected \(expected)")
+    }
 }
 
 private let perixxID = PeripheralID(vendorID: 0x04F2, productID: 0x2159)

@@ -21,6 +21,40 @@ public struct Display: Codable, Equatable {
     }
 }
 
+/// One external DCPAVServiceProxy. `serial` is the EDID alphanumeric serial and
+/// is the only writable display identity. `fallback` is an inventory-only token
+/// (the proxy's registry entry id) used when no EDID serial is readable; an
+/// identifier built from it is never accepted by a DDC write.
+public struct DisplayIdentity: Codable, Equatable {
+    public let serial: String?
+    public let name: String?
+    public let fallback: String
+    public let builtin: Bool
+    /// EDID numeric identity, used only to pair a DDC display with its
+    /// CoreGraphics row. Not a write target.
+    public let vendorID: Int?
+    public let productID: Int?
+    public let serialNumber: Int?
+
+    public init(
+        serial: String?,
+        name: String?,
+        fallback: String,
+        builtin: Bool = false,
+        vendorID: Int? = nil,
+        productID: Int? = nil,
+        serialNumber: Int? = nil
+    ) {
+        self.serial = serial
+        self.name = name
+        self.fallback = fallback
+        self.builtin = builtin
+        self.vendorID = vendorID
+        self.productID = productID
+        self.serialNumber = serialNumber
+    }
+}
+
 public enum DDCError: LocalizedError {
     case privateAPIMissing(String)
     case invalidSerial
@@ -77,10 +111,21 @@ public enum DDC {
     static let retryWait: TimeInterval = 0.05
     static let readbackAttempts = 6
     static let readbackInterval: TimeInterval = 0.2
+    static let capabilitiesOpcode: UInt8 = 0x83
+    static let capabilitiesCommand: UInt8 = 0xF3
+    static let capabilitiesReply: UInt8 = 0xE3
+    static let capabilitiesReadLength = 64
+    static let capabilitiesMaxBytes = 4096
+    static let capabilitiesMaxPackets = 64
 
     enum Reply: Equatable {
         case value(UInt16)
         case unsupported
+        case invalid
+    }
+
+    enum CapabilitiesReply: Equatable {
+        case fragment(String)
         case invalid
     }
 
@@ -90,13 +135,30 @@ public enum DDC {
         UInt8(raw & 0xFF)
     }
 
-    /// Lists every external DCPAVServiceProxy, including displays macOS is not
-    /// driving, identified by the EDID alphanumeric serial.
-    public static func displays() throws -> [Display] {
+    /// Every external display proxy, including one whose EDID cannot be read.
+    /// A display without an EDID serial only gets an inventory identity.
+    public static func displayIdentities() throws -> [DisplayIdentity] {
         try ExchangeLock.withLock {
             let sinks = try identifiedSinks()
             defer { sinks.forEach { IOObjectRelease($0.proxy) } }
-            return sinks.map { Display(serial: $0.serial, name: $0.name) }
+            return sinks.map {
+                DisplayIdentity(
+                    serial: $0.serial,
+                    name: $0.name,
+                    fallback: $0.fallback,
+                    vendorID: $0.vendorID,
+                    productID: $0.productID,
+                    serialNumber: $0.serialNumber)
+            }
+        }
+    }
+
+    /// Lists every external DCPAVServiceProxy that exposes an EDID serial,
+    /// including displays macOS is not driving.
+    public static func displays() throws -> [Display] {
+        try displayIdentities().compactMap { identity in
+            guard let serial = identity.serial else { return nil }
+            return Display(serial: serial, name: identity.name ?? "Unknown Display")
         }
     }
 
@@ -106,6 +168,20 @@ public enum DDC {
         return try ExchangeLock.withLock {
             try withAVService(for: target) { api, av in
                 try readVCP(api, av, code: inputVCP)
+            }
+        }
+    }
+
+    /// Reads the monitor's MCCS capabilities string in offset-addressed
+    /// fragments. A display that cannot answer makes this throw; callers fall
+    /// back to the standard input list.
+    public static func capabilities(serial: String) throws -> String {
+        let target = serial.trimmingCharacters(in: .whitespacesAndNewlines)
+        return try ExchangeLock.withLock {
+            try withAVService(for: target) { api, av in
+                try assembleCapabilities { offset in
+                    try readCapabilityFragment(api, av, offset: offset)
+                }
             }
         }
     }
@@ -167,8 +243,12 @@ public enum DDC {
 
     private struct IdentifiedSink {
         let proxy: io_service_t
-        let serial: String
-        let name: String
+        let serial: String?
+        let name: String?
+        let fallback: String
+        let vendorID: Int?
+        let productID: Int?
+        let serialNumber: Int?
     }
 
     private static func identifiedSinks() throws -> [IdentifiedSink] {
@@ -177,16 +257,32 @@ public enum DDC {
         defer { proxies.forEach { IOObjectRelease($0) } }
         var sinks: [IdentifiedSink] = []
         for proxy in proxies {
-            guard let av = api.create(nil, proxy) else { continue }
-            defer { releaseIOAVService(av) }
-            guard let edid = readEDID(api, av), let serial = edidDescriptor(edid, tag: 0xFF) else {
-                continue
+            var registryID: UInt64 = 0
+            IORegistryEntryGetRegistryEntryID(proxy, &registryID)
+            var serial: String?
+            var name: String?
+            var vendorID: Int?
+            var productID: Int?
+            var serialNumber: Int?
+            if let av = api.create(nil, proxy) {
+                defer { releaseIOAVService(av) }
+                if let edid = readEDID(api, av) {
+                    serial = edidDescriptor(edid, tag: 0xFF)
+                    name = edidDescriptor(edid, tag: 0xFC)
+                    vendorID = edidVendorID(edid)
+                    productID = edidProductID(edid)
+                    serialNumber = edidSerialNumber(edid)
+                }
             }
             IOObjectRetain(proxy)
             sinks.append(IdentifiedSink(
                 proxy: proxy,
                 serial: serial,
-                name: edidDescriptor(edid, tag: 0xFC) ?? "Unknown Display"
+                name: name,
+                fallback: "reg-\(String(registryID, radix: 16))",
+                vendorID: vendorID,
+                productID: productID,
+                serialNumber: serialNumber
             ))
         }
         return sinks
@@ -244,8 +340,9 @@ public enum DDC {
         let api = try IOAVServiceAPI.functions()
         let sinks = try identifiedSinks()
         defer { sinks.forEach { IOObjectRelease($0.proxy) } }
-        let index = try uniqueIndex(for: serial, in: sinks.map(\.serial))
-        guard let av = api.create(nil, sinks[index].proxy) else {
+        let identified = sinks.filter { $0.serial != nil }
+        let index = try uniqueIndex(for: serial, in: identified.map { $0.serial! })
+        guard let av = api.create(nil, identified[index].proxy) else {
             throw DDCError.communication(kIOReturnNoDevice, "IOAVServiceCreateWithService")
         }
         defer { releaseIOAVService(av) }
@@ -274,6 +371,23 @@ public enum DDC {
             sum = sum &+ edid[index]
         }
         return sum == 0
+    }
+
+    // EDID header fields: manufacturer id at 8-9 (big-endian), product code
+    // at 10-11 (little-endian), serial number at 12-15 (little-endian).
+    static func edidVendorID(_ edid: [UInt8]) -> Int? {
+        guard edid.count >= 16 else { return nil }
+        return Int(edid[8]) << 8 | Int(edid[9])
+    }
+
+    static func edidProductID(_ edid: [UInt8]) -> Int? {
+        guard edid.count >= 16 else { return nil }
+        return Int(edid[10]) | Int(edid[11]) << 8
+    }
+
+    static func edidSerialNumber(_ edid: [UInt8]) -> Int? {
+        guard edid.count >= 16 else { return nil }
+        return Int(edid[12]) | Int(edid[13]) << 8 | Int(edid[14]) << 16 | Int(edid[15]) << 24
     }
 
     // 18-byte display descriptors at 54, 72, 90, 108; tag 0xFC is the product
@@ -353,6 +467,284 @@ public enum DDC {
             return .unsupported
         default:
             return .invalid
+        }
+    }
+
+    // MARK: - Capabilities
+
+    static func capabilitiesRequest(offset: Int) -> [UInt8] {
+        let high = UInt8((offset >> 8) & 0xFF)
+        let low = UInt8(offset & 0xFF)
+        let address = UInt8(vcpAddress)
+        return [
+            capabilitiesOpcode, capabilitiesCommand, high, low,
+            0x6E ^ address ^ capabilitiesOpcode ^ capabilitiesCommand ^ high ^ low,
+        ]
+    }
+
+    // MCCS capabilities reply payload: 0xE3, echoed 16-bit offset, then the
+    // text fragment. The length byte carries 0x80 | payload length.
+    static func parseCapabilitiesReply(_ reply: [UInt8], offset: Int) -> CapabilitiesReply {
+        guard reply.count >= 6, reply[0] == 0x6E, reply[1] & 0x80 != 0 else {
+            return .invalid
+        }
+        let length = Int(reply[1] & 0x7F)
+        guard length >= 3, reply.count >= length + 3 else {
+            return .invalid
+        }
+        var checksum: UInt8 = 0x50 ^ reply[0] ^ reply[1]
+        for index in 2..<(2 + length) {
+            checksum ^= reply[index]
+        }
+        guard checksum == reply[length + 2] else {
+            return .invalid
+        }
+        let payload = Array(reply[2..<(2 + length)])
+        guard payload[0] == capabilitiesReply else {
+            return .invalid
+        }
+        let echoed = Int(payload[1]) << 8 | Int(payload[2])
+        guard echoed == offset else {
+            return .invalid
+        }
+        guard let text = String(bytes: payload[3...], encoding: .utf8) else {
+            return .invalid
+        }
+        return .fragment(text)
+    }
+
+    /// Reassembles offset-addressed fragments. A zero-length fragment is the
+    /// end marker. Bounds stop a monitor that never terminates.
+    static func assembleCapabilities(
+        maxBytes: Int = capabilitiesMaxBytes,
+        maxPackets: Int = capabilitiesMaxPackets,
+        request: (Int) throws -> String
+    ) throws -> String {
+        var offset = 0
+        var text = ""
+        var packets = 0
+        while true {
+            guard packets < maxPackets, offset <= maxBytes else {
+                throw DDCError.invalidReply("read capabilities (bounds)")
+            }
+            let fragment = try request(offset)
+            if fragment.isEmpty {
+                return text
+            }
+            text += fragment
+            offset += fragment.utf8.count
+            packets += 1
+            guard text.utf8.count <= maxBytes else {
+                throw DDCError.invalidReply("read capabilities (length)")
+            }
+        }
+    }
+
+    /// Supported VCP 0x60 values from `vcp(60(...))` in the capabilities text.
+    /// Hex byte values and inclusive `XX..YY` ranges are accepted. Nil means
+    /// the capability is absent or has no usable value list; callers then use
+    /// the standard fallback list.
+    static func inputValues(fromCapabilities capabilities: String) -> [Int]? {
+        // MCCS wraps the whole capabilities string in one pair of parentheses:
+        // "(prot(monitor)type(lcd)vcp(...))". Unwrap it so vcp is a top-level
+        // group; a nested "vcp" inside model(...) is then correctly ignored.
+        let chars = unwrappedCapabilities(capabilities)
+        guard let content = groupContent(named: "vcp", in: chars) else {
+            return nil
+        }
+        var index = content.lowerBound
+        while index < content.upperBound {
+            skipCapabilitySeparators(chars, &index, until: content.upperBound)
+            guard index < content.upperBound else { break }
+            if chars[index] == "(" {
+                index = skipCapabilityGroup(chars, from: index)
+                continue
+            }
+            guard let token = readHexToken(chars, &index, until: content.upperBound) else {
+                index += 1
+                continue
+            }
+            skipCapabilityWhitespace(chars, &index, until: content.upperBound)
+            if index < content.upperBound, chars[index] == "(" {
+                let close = skipCapabilityGroup(chars, from: index)
+                if token == Int(inputVCP) {
+                    let end = min(close - 1, content.upperBound)
+                    return parseCapabilityValues(chars, from: index + 1, until: end)
+                }
+                index = close
+            }
+        }
+        return nil
+    }
+
+    private static func readCapabilityFragment(
+        _ api: IOAVFunctions,
+        _ av: UnsafeMutableRawPointer,
+        offset: Int
+    ) throws -> String {
+        var lastError = DDCError.invalidReply("read capabilities")
+        for attempt in 0..<readAttempts {
+            if attempt > 0 {
+                Thread.sleep(forTimeInterval: retryWait)
+            }
+            let request = capabilitiesRequest(offset: offset)
+            let writeResult = request.withUnsafeBytes { buffer in
+                api.write(av, chipAddress, vcpAddress, UnsafeMutableRawPointer(mutating: buffer.baseAddress!), UInt32(buffer.count))
+            }
+            guard writeResult == kIOReturnSuccess else {
+                lastError = .communication(writeResult, "capabilities request")
+                continue
+            }
+            Thread.sleep(forTimeInterval: readWait)
+            var reply = [UInt8](repeating: 0, count: capabilitiesReadLength)
+            let readResult = reply.withUnsafeMutableBytes { buffer in
+                api.read(av, chipAddress, vcpAddress, buffer.baseAddress!, UInt32(buffer.count))
+            }
+            guard readResult == kIOReturnSuccess else {
+                lastError = .communication(readResult, "capabilities reply")
+                continue
+            }
+            switch parseCapabilitiesReply(reply, offset: offset) {
+            case .fragment(let text):
+                return text
+            case .invalid:
+                lastError = .invalidReply("read capabilities at offset \(offset)")
+            }
+        }
+        throw lastError
+    }
+
+    static func unwrappedCapabilities(_ capabilities: String) -> [Character] {
+        let trimmed = Array(capabilities.lowercased()
+            .trimmingCharacters(in: .whitespacesAndNewlines))
+        guard trimmed.first == "(", let last = trimmed.last, last == ")" else {
+            return trimmed
+        }
+        let close = skipCapabilityGroup(trimmed, from: 0)
+        guard close == trimmed.count else { return trimmed }
+        return Array(trimmed[1..<(trimmed.count - 1)])
+    }
+
+    // Finds a top-level `name(` group and returns the content between its
+    // parentheses. Nested groups are skipped for the name search.
+    static func groupContent(named name: String, in chars: [Character]) -> Range<Int>? {
+        let target = Array(name)
+        guard !target.isEmpty, chars.count >= target.count else { return nil }
+        var depth = 0
+        var index = 0
+        while index < chars.count {
+            let char = chars[index]
+            if char == "(" {
+                depth += 1
+                index += 1
+                continue
+            }
+            if char == ")" {
+                depth = max(0, depth - 1)
+                index += 1
+                continue
+            }
+            if depth == 0, index + target.count <= chars.count,
+               Array(chars[index..<(index + target.count)]) == target {
+                var probe = index + target.count
+                skipCapabilityWhitespace(chars, &probe, until: chars.count)
+                if probe < chars.count, chars[probe] == "(" {
+                    let close = skipCapabilityGroup(chars, from: probe)
+                    let end = min(close - 1, chars.count)
+                    guard end > probe + 1 else { return nil }
+                    return (probe + 1)..<end
+                }
+            }
+            index += 1
+        }
+        return nil
+    }
+
+    // Returns the index just past the matching ')' (or the end when unmatched).
+    private static func skipCapabilityGroup(_ chars: [Character], from openIndex: Int) -> Int {
+        guard openIndex < chars.count, chars[openIndex] == "(" else { return openIndex }
+        var depth = 0
+        var index = openIndex
+        while index < chars.count {
+            if chars[index] == "(" { depth += 1 }
+            if chars[index] == ")" {
+                depth -= 1
+                if depth == 0 { return index + 1 }
+            }
+            index += 1
+        }
+        return chars.count
+    }
+
+    private static func parseCapabilityValues(
+        _ chars: [Character],
+        from start: Int,
+        until end: Int
+    ) -> [Int]? {
+        var values: [Int] = []
+        var index = start
+        while index < end {
+            skipCapabilitySeparators(chars, &index, until: end)
+            guard index < end else { break }
+            if chars[index] == "(" {
+                index = skipCapabilityGroup(chars, from: index)
+                continue
+            }
+            guard let first = readHexToken(chars, &index, until: end) else {
+                index += 1
+                continue
+            }
+            skipCapabilityWhitespace(chars, &index, until: end)
+            var last = first
+            if index + 1 < end, chars[index] == ".", chars[index + 1] == "." {
+                index += 2
+                skipCapabilityWhitespace(chars, &index, until: end)
+                if let second = readHexToken(chars, &index, until: end) {
+                    last = second
+                }
+            }
+            if (0...255).contains(first), (0...255).contains(last), first <= last {
+                for value in first...last where !values.contains(value) {
+                    values.append(value)
+                }
+            }
+        }
+        return values.isEmpty ? nil : values
+    }
+
+    // Reads 1-4 hex digits; a longer run is not a capability token.
+    private static func readHexToken(
+        _ chars: [Character],
+        _ index: inout Int,
+        until end: Int
+    ) -> Int? {
+        var value = 0
+        var digits = 0
+        while index < end, chars[index].isHexDigit, digits < 4 {
+            value = value << 4 | Int(chars[index].hexDigitValue ?? 0)
+            digits += 1
+            index += 1
+        }
+        return digits == 0 ? nil : value
+    }
+
+    private static func skipCapabilityWhitespace(
+        _ chars: [Character],
+        _ index: inout Int,
+        until end: Int
+    ) {
+        while index < end, chars[index].isWhitespace {
+            index += 1
+        }
+    }
+
+    private static func skipCapabilitySeparators(
+        _ chars: [Character],
+        _ index: inout Int,
+        until end: Int
+    ) {
+        while index < end, chars[index].isWhitespace || chars[index] == "," {
+            index += 1
         }
     }
 

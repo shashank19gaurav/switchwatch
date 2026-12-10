@@ -1,23 +1,17 @@
 {
-  "displays": [
+  "profiles": [
     {
-      "role": "monitor1",
-      "name": "Monitor 1",
-      "serial": "MONITOR1_EDID_SERIAL_PLACEHOLDER",
-      "macInput": 27,
-      "windowsInput": null
-    },
-    {
-      "role": "monitor2",
-      "name": "Monitor 2",
-      "serial": "MONITOR2_EDID_SERIAL_PLACEHOLDER",
-      "macInput": 17,
-      "windowsInput": 27
+      "id": "15E24530-6952-41AD-9E55-A8A09700BB37",
+      "system": "Example workstation",
+      "steps": [
+        { "deviceID": "display:DEMO001", "kind": "displayInput", "value": 27 },
+        { "deviceID": "display:DEMO002", "kind": "displayInput", "value": null }
+      ],
+      "expectedDepartures": ["display:DEMO001", "display:DEMO002"]
     }
   ],
-  "peripherals": {
-    "keyboard": { "vendorID": 0, "productID": 0 },
-    "mouse": { "vendorID": 1133, "productID": 45091 },
-    "webcam": { "vendorID": 0, "productID": 0 }
+  "alertPreferences": {
+    "display:DEMO001": false,
+    "display:DEMO002": false
   }
 }

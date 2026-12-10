@@ -5,7 +5,8 @@ enum DisplayRole: String, Codable, CaseIterable {
     case monitor2
 }
 
-/// The three inputs the menu offers, as VCP 0x60 input-source values.
+/// The inputs the legacy desk config named, as VCP 0x60 input-source values.
+/// Kept because the bounded DDC child still validates against this set.
 enum HandoffInput: Int, CaseIterable {
     case usbC = 27
     case hdmi1 = 17
@@ -93,60 +94,98 @@ struct PeripheralsConfig: Codable {
     }
 }
 
+/// The user-local config. Generic form:
+///
+///     {
+///       "profiles": [ { "id": "<UUID>", "system": "Windows",
+///                       "steps": [ { "deviceID": "<stable id>",
+///                                    "kind": "displayInput" | "logitechChannel",
+///                                    "value": 27 | null } ],
+///                       "expectedDepartures": ["<stable id>"] } ],
+///       "alertPreferences": { "<stable device id>": true }
+///     }
+///
+/// A step with `"value": null` (or no `value` key) is unresolved: the profile
+/// it belongs to stays disabled until Settings gives it a value. The legacy
+/// desk-specific `displays`/`peripherals` blocks remain readable for
+/// migration and are preserved verbatim when the file is saved again.
 struct Config: Codable {
-    let displays: [DisplayConfig]
-    let peripherals: PeripheralsConfig
+    var profiles: [SwitchProfile] = []
+    /// Per-device alert choices by stable device ID. A missing key inherits
+    /// the device category default (keyboards and pointers on, others off).
+    var alertPreferences: [String: Bool] = [:]
+    var legacyDisplays: [DisplayConfig]?
+    var legacyPeripherals: PeripheralsConfig?
 
-    init(displays: [DisplayConfig], peripherals: PeripheralsConfig) {
-        self.displays = displays
-        self.peripherals = peripherals
+    init(
+        profiles: [SwitchProfile] = [],
+        alertPreferences: [String: Bool] = [:],
+        legacyDisplays: [DisplayConfig]? = nil,
+        legacyPeripherals: PeripheralsConfig? = nil
+    ) {
+        self.profiles = profiles
+        self.alertPreferences = alertPreferences
+        self.legacyDisplays = legacyDisplays
+        self.legacyPeripherals = legacyPeripherals
     }
 
     private enum CodingKeys: String, CodingKey {
-        case displays, peripherals
+        case profiles, alertPreferences, displays, peripherals
     }
 
-    /// A missing or malformed peripherals block leaves the displays usable;
-    /// each role then reports its own issue instead of failing the whole file.
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        displays = try container.decode([DisplayConfig].self, forKey: .displays)
-        peripherals = (try? container.decodeIfPresent(
-            PeripheralsConfig.self, forKey: .peripherals)) ?? PeripheralsConfig()
+        profiles = try container.decodeIfPresent([SwitchProfile].self, forKey: .profiles) ?? []
+        alertPreferences = try container.decodeIfPresent(
+            [String: Bool].self, forKey: .alertPreferences) ?? [:]
+        legacyDisplays = try container.decodeIfPresent(
+            [DisplayConfig].self, forKey: .displays)
+        // A missing or malformed peripherals block leaves the rest usable;
+        // each legacy role then reports its own issue instead of failing.
+        legacyPeripherals = (try? container.decodeIfPresent(
+            PeripheralsConfig.self, forKey: .peripherals)) ?? nil
     }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(profiles, forKey: .profiles)
+        try container.encode(alertPreferences, forKey: .alertPreferences)
+        try container.encodeIfPresent(legacyDisplays, forKey: .displays)
+        try container.encodeIfPresent(legacyPeripherals, forKey: .peripherals)
+    }
+
+    /// Legacy migration source, empty when the file has no legacy block.
+    var displays: [DisplayConfig] { legacyDisplays ?? [] }
+    var peripherals: PeripheralsConfig { legacyPeripherals ?? PeripheralsConfig() }
 
     func display(_ role: DisplayRole) -> DisplayConfig? {
         displays.first { $0.role == role }
     }
 
-    static let handoffMouseVendorID = 0x046D
-    static let handoffMouseProductID = 0xB023
-
-    /// The combined command is the only path that sends HID++ ChangeHost, so
-    /// its mouse must be the exact device MouseHandoff targets.
-    var mouseMatchesHandoffTarget: Bool {
-        peripherals.mouse?.vendorID == Config.handoffMouseVendorID
-            && peripherals.mouse?.productID == Config.handoffMouseProductID
+    func alertEnabled(for device: DeskDevice) -> Bool {
+        alertPreferences[device.id] ?? device.category.defaultNotify
     }
+}
 
-    /// The combined command needs a known Windows input for both displays and
-    /// the fixed MX Master 3 identity.
-    var combinedBlockers: [String] {
-        var reasons: [String] = []
-        if display(.monitor1)?.windowsSource == nil {
-            reasons.append("Monitor 1 Windows HDMI port is not configured")
+// Synthesized decode requires `expectedDepartures` even though the model
+// defaults it to empty, so a profile without the key would fail the whole
+// config. Decode leniently, but keep `id` required: profile IDs must stay
+// durable across loads. An absent optional step `value` needs no help —
+// synthesized decode already yields nil (the unresolved form).
+extension SwitchProfile {
+    init(from decoder: Decoder) throws {
+        struct Keys: CodingKey {
+            let stringValue: String
+            let intValue: Int?
+            init?(stringValue: String) { self.stringValue = stringValue; intValue = nil }
+            init?(intValue: Int) { stringValue = ""; self.intValue = intValue }
         }
-        if display(.monitor2)?.windowsSource == nil {
-            reasons.append("Monitor 2 Windows USB-C input is not configured")
-        }
-        if !mouseMatchesHandoffTarget {
-            reasons.append("Configured mouse is not the MX Master 3 (046D:B023)")
-        }
-        return reasons
-    }
-
-    var combinedReady: Bool {
-        displays.count == 2 && combinedBlockers.isEmpty
+        let container = try decoder.container(keyedBy: Keys.self)
+        id = try container.decode(UUID.self, forKey: Keys(stringValue: "id")!)
+        system = try container.decode(String.self, forKey: Keys(stringValue: "system")!)
+        steps = try container.decodeIfPresent([SwitchStep].self, forKey: Keys(stringValue: "steps")!) ?? []
+        expectedDepartures = try container.decodeIfPresent(
+            [String].self, forKey: Keys(stringValue: "expectedDepartures")!) ?? []
     }
 }
 
@@ -164,6 +203,13 @@ enum ConfigIssue: Error, Equatable, CustomStringConvertible {
     case emptyDisplayName(DisplayRole)
     case invalidMacInput(DisplayRole, Int)
     case invalidWindowsInput(DisplayRole, Int)
+    case duplicateProfileID(UUID)
+    case emptyProfileName(UUID)
+    case emptyStepDeviceID(UUID)
+    case invalidStepValue(UUID, Int)
+    case duplicateStepTarget(UUID, String)
+    case emptyExpectedDeparture(UUID)
+    case emptyAlertPreferenceKey
 
     var description: String {
         switch self {
@@ -196,6 +242,20 @@ enum ConfigIssue: Error, Equatable, CustomStringConvertible {
                 return "monitor1.windowsInput \(value) must be unset, HDMI 1 (17) or HDMI 2 (18)."
             }
             return "monitor2.windowsInput \(value) must be unset or USB-C (27)."
+        case .duplicateProfileID(let id):
+            return "Two profiles share the id \(id.uuidString)."
+        case .emptyProfileName(let id):
+            return "Profile \(id.uuidString) has an empty name."
+        case .emptyStepDeviceID(let id):
+            return "Profile \(id.uuidString) has a step with an empty deviceID."
+        case .invalidStepValue(let id, let value):
+            return "Profile \(id.uuidString) has a step value \(value); values must be zero or greater (use null while unresolved)."
+        case .duplicateStepTarget(let id, let deviceID):
+            return "Profile \(id.uuidString) targets \(deviceID) more than once."
+        case .emptyExpectedDeparture(let id):
+            return "Profile \(id.uuidString) lists an empty expected-departure device ID."
+        case .emptyAlertPreferenceKey:
+            return "An alert preference has an empty device ID."
         }
     }
 }
@@ -232,18 +292,69 @@ enum ConfigLoader {
         return config
     }
 
+    /// Atomically writes the config, preserving any legacy blocks verbatim.
+    static func save(_ config: Config, to url: URL = defaultURL) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try encoder.encode(config)
+        try FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: url, options: [.atomic])
+    }
+
     static func validate(_ config: Config) throws {
-        guard config.displays.count == 2 else {
-            throw ConfigIssue.wrongDisplayCount(config.displays.count)
+        // The legacy block is validated only when present, so a generic
+        // file without `displays` is fine; a legacy file keeps its old rules.
+        if let legacyDisplays = config.legacyDisplays {
+            try validateLegacyDisplays(legacyDisplays)
+        }
+
+        var profileIDs = Set<UUID>()
+        for profile in config.profiles {
+            if !profileIDs.insert(profile.id).inserted {
+                throw ConfigIssue.duplicateProfileID(profile.id)
+            }
+            if profile.system.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                throw ConfigIssue.emptyProfileName(profile.id)
+            }
+            var targets = Set<String>()
+            for step in profile.steps {
+                let trimmed = step.deviceID.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty || trimmed != step.deviceID {
+                    throw ConfigIssue.emptyStepDeviceID(profile.id)
+                }
+                if let value = step.value, value < 0 {
+                    throw ConfigIssue.invalidStepValue(profile.id, value)
+                }
+                let key = "\(step.deviceID)|\(step.kind.rawValue)"
+                if !targets.insert(key).inserted {
+                    throw ConfigIssue.duplicateStepTarget(profile.id, step.deviceID)
+                }
+            }
+            for departure in profile.expectedDepartures
+            where departure.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                throw ConfigIssue.emptyExpectedDeparture(profile.id)
+            }
+        }
+
+        for key in config.alertPreferences.keys
+        where key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw ConfigIssue.emptyAlertPreferenceKey
+        }
+    }
+
+    private static func validateLegacyDisplays(_ displays: [DisplayConfig]) throws {
+        guard displays.count == 2 else {
+            throw ConfigIssue.wrongDisplayCount(displays.count)
         }
         for role in DisplayRole.allCases {
-            let count = config.displays.filter { $0.role == role }.count
+            let count = displays.filter { $0.role == role }.count
             if count == 0 { throw ConfigIssue.displayRoleMissing(role) }
             if count > 1 { throw ConfigIssue.duplicateDisplayRole(role) }
         }
 
         var serials = Set<String>()
-        for display in config.displays {
+        for display in displays {
             if display.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 throw ConfigIssue.emptyDisplayName(display.role)
             }

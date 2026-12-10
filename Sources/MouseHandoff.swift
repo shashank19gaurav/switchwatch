@@ -1,16 +1,14 @@
 // MouseHandoff.swift
-// The MX Master 3 HID++ ChangeHost half of Desk Handoff.
+// HID++ ChangeHost transport for desk handoff.
 //
 // Ported from workstation-ops `mac/mx-master-handoff/MXMasterHandoff.swift` at
 // commit 18ec4186be16acfb5e57fd4b54645549e96d55df, which was reviewed together
-// with its synthetic suite. HID++ framing, reply matching, feature probing,
-// device selection and the single-write bound are unchanged. The CLI, its
-// watchdog and the self-test entry point were removed in favour of the
-// `MouseHandoff` facade at the bottom of this file. One deliberate semantic
-// change: a mouse not on the Mac channel is an error there, so a normal return
-// always means one write was accepted.
+// with its synthetic suite. HID++ framing, reply matching, feature probing and
+// the single-write bound are unchanged. Targets are matched by the exact
+// stable device ID shared with the inventory, never by VID/PID or array index.
+// A currently selected channel is a no-op; any other target gets one write.
 //
-// `info()` and `switchToWindows()` block: IOHIDDeviceSetReport has no caller
+// `info()` and `switchChannel()` block: IOHIDDeviceSetReport has no caller
 // timeout. Run them from a bounded headless subprocess of the app binary and
 // kill it after `MouseHandoff.maximumRuntimeSeconds`.
 
@@ -18,7 +16,6 @@ import Foundation
 import IOKit.hid
 
 let logitechVendorID = 0x046D
-let mxMaster3ProductID = 0xB023
 let changeHostFeatureID: UInt16 = 0x1814
 let directDeviceIndex: UInt8 = 0xFF
 let firstSoftwareID: UInt8 = 0x0A
@@ -94,8 +91,9 @@ enum HIDPP {
         guard params.count >= 2 else { return nil }
         let hosts = Int(params[0])
         let current = Int(params[1])
-        // The MX Master 3 has three Easy-Switch channels. Refuse nonsense.
-        guard (1...3).contains(hosts), current >= 0, current < hosts else { return nil }
+        // Host count and current channel are single bytes. Any positive count
+        // is valid; a fresh getHostInfo bounds the channel before a write.
+        guard hosts >= 1, current >= 0, current < hosts else { return nil }
         return HostInfo(hosts: hosts, currentZeroBased: current)
     }
 }
@@ -112,6 +110,9 @@ struct HIDCandidate {
     let productID: Int
     let usagePage: Int
     let usage: Int
+    var serial: String? = nil
+    var deviceAddress: String? = nil
+    var locationID: Int? = nil
 }
 
 // SDK spellings (kIOHIDTransportBluetoothValue / BluetoothLowEnergyValue) plus
@@ -125,11 +126,27 @@ func isBluetoothTransport(_ transport: String?) -> Bool {
     return bluetoothTransports.contains(transport)
 }
 
-// Exact VID/PID plus direct Bluetooth. No USB cable, no receiver, no ff00.
-func isTarget(_ candidate: HIDCandidate) -> Bool {
-    candidate.vendorID == logitechVendorID
-        && candidate.productID == mxMaster3ProductID
-        && isBluetoothTransport(candidate.transport)
+// Direct Bluetooth Logitech devices may expose HID++ ChangeHost. USB, a
+// receiver and other vendors are not HID++ host-switch targets.
+func isHIDPPCandidate(_ candidate: HIDCandidate) -> Bool {
+    candidate.vendorID == logitechVendorID && isBluetoothTransport(candidate.transport)
+}
+
+// Stable identity shared with the inventory. Never the array index.
+func hidDeviceID(_ candidate: HIDCandidate) -> String {
+    DeviceIdentifier.hid(
+        vendorID: candidate.vendorID,
+        productID: candidate.productID,
+        transport: candidate.transport,
+        serial: candidate.serial,
+        deviceAddress: candidate.deviceAddress,
+        locationID: candidate.locationID)
+}
+
+func hidCategory(_ candidate: HIDCandidate) -> DeviceCategory {
+    if candidate.usagePage == 0x01 && candidate.usage == 0x06 { return .keyboard }
+    if candidate.usagePage == 0x01 && candidate.usage == 0x02 { return .pointer }
+    return .bluetooth
 }
 
 // ---------------------------------------------------------------------------
@@ -137,7 +154,7 @@ func isTarget(_ candidate: HIDCandidate) -> Bool {
 // ---------------------------------------------------------------------------
 
 enum SetHostResult {
-    case accepted
+    case sent                  // driver accepted the report; ChangeHost does not answer
     case rejected(UInt8)       // HID++ error code
     case writeFailed(IOReturn)
 }
@@ -451,8 +468,9 @@ final class IOHIDSession: HIDDeviceSession {
         case .reply(.error(let code)):
             return .rejected(code)
         case .reply(.match), .reply(.unrelated), .reply(.short), .noReply:
-            // Success never answers: the link is torn down while executing.
-            return .accepted
+            // ChangeHost tears the link down while executing, so a normal
+            // success never answers. The write was sent; it is not confirmed.
+            return .sent
         }
     }
 }
@@ -495,7 +513,10 @@ final class IOHIDBackend: HIDBackend {
                 vendorID: intProperty(device, kIOHIDVendorIDKey) ?? 0,
                 productID: intProperty(device, kIOHIDProductIDKey) ?? 0,
                 usagePage: intProperty(device, kIOHIDPrimaryUsagePageKey) ?? 0,
-                usage: intProperty(device, kIOHIDPrimaryUsageKey) ?? 0)
+                usage: intProperty(device, kIOHIDPrimaryUsageKey) ?? 0,
+                serial: stringProperty(device, kIOHIDSerialNumberKey),
+                deviceAddress: stringProperty(device, "DeviceAddress"),
+                locationID: intProperty(device, kIOHIDLocationIDKey))
             descriptors.append(candidate)
             devices.append(device)
         }
@@ -543,22 +564,74 @@ struct Target {
     let session: HIDDeviceSession
 }
 
-func selectTarget(_ backend: HIDBackend) throws -> Target {
-    let all = backend.candidates()
-    let matched = all.filter(isTarget)
+struct HIDPPProbe: Codable, Equatable {
+    let deviceID: String
+    let name: String
+    let category: DeviceCategory
+    let vendorID: Int
+    let productID: Int
+    let hosts: Int?
+    let currentOneBased: Int?
+    let error: String?
+}
 
-    if matched.isEmpty {
-        let sameModel = all.contains {
-            $0.vendorID == logitechVendorID && $0.productID == mxMaster3ProductID
+func describeHIDPPError(_ error: Error) -> String {
+    if let error = error as? MouseHandoffError { return error.message }
+    if let error = error as? HIDOpenError { return describeIOKit(error.code) }
+    if error is HIDFeatureRejected {
+        return "The device rejected the ChangeHost (0x1814) feature probe."
+    }
+    if let error = error as? HIDRequestRejected {
+        return String(format: "The device rejected getHostInfo with HID++ error 0x%02X.", Int(error.code))
+    }
+    return String(describing: error)
+}
+
+/// Selects one exact candidate for a write. `deviceID` is the stable identity
+/// shared with the inventory. Multiple candidates with the same identity are
+/// ambiguous for a write (several HID collections cannot be told apart from
+/// several devices that report the same serial), so no device is opened.
+func selectTarget(_ backend: HIDBackend, deviceID: String?) throws -> Target {
+    let candidates = backend.candidates().filter(isHIDPPCandidate)
+
+    if candidates.isEmpty {
+        throw MouseHandoffError(
+            message: "No connected Bluetooth Logitech HID++ device found. Wake the device "
+                + "and confirm it is paired and connected over Bluetooth. "
+                + "No device was opened.",
+            code: 1)
+    }
+
+    let matched: [HIDCandidate]
+    if let deviceID = deviceID {
+        guard DeviceIdentifier.isWritableHIDID(deviceID) else {
+            throw MouseHandoffError(
+                message: "\(deviceID) is not a persistent HID++ identity; no device was opened.",
+                code: 1)
         }
-        let message = sameModel
-            ? "MX Master 3 (046D:B023) is present but not over direct Bluetooth; "
-                + "this app only switches it over Bluetooth. Connect it over Bluetooth "
-                + "or wake it, then retry."
-            : "No connected Bluetooth MX Master 3 (046D:B023) found. Wake the mouse "
-                + "(click it) and confirm it is paired and connected over Bluetooth. "
-                + "No device was opened."
-        throw MouseHandoffError(message: message, code: 1)
+        matched = candidates.filter { hidDeviceID($0) == deviceID }
+        guard !matched.isEmpty else {
+            throw MouseHandoffError(
+                message: "No connected Bluetooth Logitech device reports the stable ID "
+                    + "\"\(deviceID)\". No device was opened.",
+                code: 1)
+        }
+    } else {
+        let ids = Set(candidates.map(hidDeviceID).filter(DeviceIdentifier.isWritableHIDID))
+        guard !ids.isEmpty else {
+            throw MouseHandoffError(
+                message: "Logitech Bluetooth devices are present but none reports a "
+                    + "persistent identity (serial or address). No device was opened.",
+                code: 1)
+        }
+        guard ids.count == 1, let id = ids.first else {
+            let list = ids.sorted().map { "  - \($0)" }.joined(separator: "\n")
+            throw MouseHandoffError(
+                message: "Found \(ids.count) Logitech Bluetooth identities; provide an exact device ID:\n"
+                    + list + "\nNo device was opened.",
+                code: 1)
+        }
+        matched = candidates.filter { hidDeviceID($0) == id }
     }
 
     if matched.count > 1 {
@@ -566,9 +639,9 @@ func selectTarget(_ backend: HIDBackend) throws -> Target {
             "  - \($0.product) [\(formatUsage($0)), transport \($0.transport)]"
         }.joined(separator: "\n")
         throw MouseHandoffError(
-            message: "Found \(matched.count) matching MX Master 3 Bluetooth devices; "
-                + "refusing to guess:\n\(list)\nDisconnect or unpair the extra device "
-                + "and retry. No device was opened.",
+            message: "Found \(matched.count) HID++ candidates with the same stable ID; "
+                + "refusing to guess which one to write:\n\(list)\n"
+                + "Disconnect or unpair the extra device and retry. No device was opened.",
             code: 1)
     }
 
@@ -579,7 +652,7 @@ func selectTarget(_ backend: HIDBackend) throws -> Target {
                 message: "\(candidate.product) is connected over \(candidate.transport), "
                     + "but returned no usable HID++ ChangeHost (0x1814) reply "
                     + "(unsupported or no response). No switch was attempted. "
-                    + "Wake the mouse and retry.",
+                    + "Wake the device and retry.",
                 code: 1)
         }
         return Target(candidate: candidate, session: session)
@@ -589,7 +662,7 @@ func selectTarget(_ backend: HIDBackend) throws -> Target {
         let action = openError.duringRequest
             ? "could not send an HID++ request to" : "could not open"
         throw MouseHandoffError(
-            message: "The mouse handoff \(action) \(candidate.product): "
+            message: "The host switch \(action) \(candidate.product): "
                 + describeIOKit(openError.code),
             code: 1)
     } catch let rejected as HIDFeatureRejected {
@@ -629,69 +702,124 @@ func readHostInfo(_ session: HIDDeviceSession, product: String) throws -> HostIn
     }
 }
 
+/// Read-only discovery for the controls list. Each stable identity is probed
+/// once; failures are reported per device and never stop the others.
+func probeHIDPPControls(_ backend: HIDBackend) -> [HIDPPProbe] {
+    var groups: [String: [HIDCandidate]] = [:]
+    for candidate in backend.candidates().filter(isHIDPPCandidate) {
+        let id = hidDeviceID(candidate)
+        // A model-scoped identity has no target that a lookalike could not
+        // inherit, so it is inventory-only and never becomes a control.
+        guard DeviceIdentifier.isWritableHIDID(id) else { continue }
+        groups[id, default: []].append(candidate)
+    }
+
+    var probes: [HIDPPProbe] = []
+    for id in groups.keys.sorted() {
+        guard let candidate = groups[id]?.first else { continue }
+        // A pointing device also exposes keyboard usages, so a pointer
+        // collection identifies the whole device as the pointer it is.
+        let category: DeviceCategory
+        if groups[id]?.contains(where: { $0.usagePage == 0x01 && $0.usage == 0x02 }) == true {
+            category = .pointer
+        } else {
+            category = hidCategory(candidate)
+        }
+        func probe(hosts: Int?, current: Int?, error: String?) -> HIDPPProbe {
+            HIDPPProbe(
+                deviceID: id,
+                name: candidate.product,
+                category: category,
+                vendorID: candidate.vendorID,
+                productID: candidate.productID,
+                hosts: hosts,
+                currentOneBased: current,
+                error: error)
+        }
+        do {
+            guard let session = try backend.open(candidate) else {
+                probes.append(probe(hosts: nil, current: nil,
+                                    error: "No usable HID++ ChangeHost (0x1814) reply."))
+                continue
+            }
+            defer { session.close() }
+            do {
+                guard let info = try session.hostInfo() else {
+                    probes.append(probe(hosts: nil, current: nil,
+                                        error: "getHostInfo returned no valid reply."))
+                    continue
+                }
+                probes.append(probe(hosts: info.hosts, current: info.currentOneBased, error: nil))
+            } catch {
+                probes.append(probe(hosts: nil, current: nil,
+                                    error: describeHIDPPError(error)))
+            }
+        } catch {
+            probes.append(probe(hosts: nil, current: nil,
+                                error: describeHIDPPError(error)))
+        }
+    }
+    return probes
+}
+
 // ---------------------------------------------------------------------------
 // Facade
 // ---------------------------------------------------------------------------
+
+enum HIDPPSwitchOutcome: String {
+    case sent = "sent"
+    case noOp = "no-op"
+}
 
 enum MouseHandoff {
     /// The app runs these calls in a headless subprocess of its own binary and
     /// kills it after this long. IOHIDDeviceSetReport has no caller timeout.
     static let maximumRuntimeSeconds: TimeInterval = 15
 
-    /// MX Master 3 Easy-Switch slot for the Mac host, one-based. Shared with
-    /// the workflow preflight so both check the same channel.
-    static let macChannelOneBased = 2
-
-    /// MX Master 3 Easy-Switch slot for the Windows host, one-based.
-    static let windowsChannelOneBased = 1
-
-    /// Read-only host count and current one-based Easy-Switch channel.
-    static func info() throws -> HostInfo {
-        try info(backend: IOHIDBackend())
-    }
-
-    /// Sends one HID++ setCurrentHost for the Windows slot. A normal return
-    /// means the driver accepted the write, so it was sent; reconnection to
-    /// Windows cannot be confirmed here. Throws without writing if the mouse
-    /// is not on the Mac channel (2) immediately before the write, or if the
-    /// write is rejected.
-    static func switchToWindows() throws {
-        try switchToWindows(backend: IOHIDBackend())
-    }
-
-    static func info(backend: HIDBackend) throws -> HostInfo {
-        let target = try selectTarget(backend)
+    /// Read-only host count and current one-based channel.
+    static func info(deviceID: String? = nil, backend: HIDBackend = IOHIDBackend()) throws -> HostInfo {
+        let target = try selectTarget(backend, deviceID: deviceID)
         defer { target.session.close() }
         return try readHostInfo(target.session, product: target.candidate.product)
     }
 
-    static func switchToWindows(backend: HIDBackend) throws {
-        let target = try selectTarget(backend)
-        defer { target.session.close() }
-
-        let initial = try readHostInfo(target.session, product: target.candidate.product)
-        // Re-read immediately before the only write: the mouse must still be
-        // on the Mac channel, or the handoff would start from the wrong host.
-        // A normal return means a write was accepted and is therefore sent.
-        guard initial.currentOneBased == macChannelOneBased else {
-            let state = initial.currentOneBased == windowsChannelOneBased
-                ? "already reports the Windows Easy-Switch channel \(windowsChannelOneBased)"
-                : "reports Easy-Switch channel \(initial.currentOneBased)"
+    /// Sends one setCurrentHost for `channelOneBased`, after re-reading the
+    /// channel count and current channel. The target is matched by its exact
+    /// stable ID. A currently selected channel is a no-op. A normal return
+    /// means the driver accepted the one write; device confirmation is not
+    /// observable because ChangeHost tears the link down.
+    static func switchChannel(
+        deviceID: String,
+        channelOneBased: Int,
+        backend: HIDBackend = IOHIDBackend()
+    ) throws -> HIDPPSwitchOutcome {
+        guard (1...255).contains(channelOneBased) else {
             throw MouseHandoffError(
-                message: "The mouse \(state); it must be on channel "
-                    + "\(macChannelOneBased) (Mac) immediately before the host "
-                    + "change. No host change was sent. Switch it with the "
-                    + "underside Easy-Switch button and retry.",
+                message: "Channel \(channelOneBased) is outside 1 through 255. "
+                    + "No host change was sent.",
                 code: 1)
         }
+        let target = try selectTarget(backend, deviceID: deviceID)
+        defer { target.session.close() }
 
-        // Exactly one write. Success never replies: the device tears the link
-        // down while executing. A clean IOReturn proves the driver accepted the
-        // buffer, not that the device acted.
+        let info = try readHostInfo(target.session, product: target.candidate.product)
+        guard channelOneBased <= info.hosts else {
+            throw MouseHandoffError(
+                message: "\(target.candidate.product) reports \(info.hosts) host "
+                    + "channel(s); channel \(channelOneBased) is unavailable. "
+                    + "No host change was sent.",
+                code: 1)
+        }
+        if info.currentOneBased == channelOneBased {
+            return .noOp
+        }
+
+        // Exactly one write. No reply is normal; the write is sent once and
+        // never retried.
         switch target.session.setCurrentHost(
-            zeroBased: UInt8(windowsChannelOneBased - 1)) {
-        case .accepted:
-            return
+            zeroBased: UInt8(channelOneBased - 1)) {
+        case .sent:
+            return .sent
         case .rejected(let code):
             throw MouseHandoffError(
                 message: String(format: "The device rejected setCurrentHost with "
@@ -703,5 +831,10 @@ enum MouseHandoff {
                     + "No channel change was confirmed.",
                 code: 1)
         }
+    }
+
+    /// Read-only probes for controls discovery.
+    static func controls(backend: HIDBackend = IOHIDBackend()) -> [HIDPPProbe] {
+        probeHIDPPControls(backend)
     }
 }

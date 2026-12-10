@@ -162,7 +162,7 @@ enum Peripherals {
         return records
     }
 
-    private static func entries(matching className: String) throws -> [io_registry_entry_t] {
+    static func entries(matching className: String) throws -> [io_registry_entry_t] {
         var iterator: io_iterator_t = 0
         let status = IOServiceGetMatchingServices(
             kIOMainPortDefault, IOServiceMatching(className), &iterator)
@@ -183,7 +183,7 @@ enum Peripherals {
         return entries
     }
 
-    private static func intProperty(_ entry: io_registry_entry_t, _ key: String) -> Int? {
+    static func intProperty(_ entry: io_registry_entry_t, _ key: String) -> Int? {
         guard let value = IORegistryEntryCreateCFProperty(
             entry, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() else {
             return nil
@@ -191,7 +191,7 @@ enum Peripherals {
         return (value as? NSNumber)?.intValue
     }
 
-    private static func stringProperty(_ entry: io_registry_entry_t, _ key: String) -> String? {
+    static func stringProperty(_ entry: io_registry_entry_t, _ key: String) -> String? {
         guard let value = IORegistryEntryCreateCFProperty(
             entry, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() else {
             return nil

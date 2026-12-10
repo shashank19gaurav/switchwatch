@@ -175,6 +175,114 @@ func runDDCTests() throws -> Int {
     }
     equal(writes, [27], "Readback timeout still sends exactly one Set VCP")
 
+    // MARK: Capabilities
+
+    let request0 = DDC.capabilitiesRequest(offset: 0)
+    equal(request0, [0x83, 0xF3, 0x00, 0x00, 0x4F], "Get Capabilities request at offset 0")
+    let request32 = DDC.capabilitiesRequest(offset: 32)
+    equal(Array(request32[2...3]), [0x00, 0x20], "Get Capabilities carries a big-endian offset")
+    var requestChecksum: UInt8 = 0x6E ^ 0x51
+    for byte in request32 {
+        requestChecksum ^= byte
+    }
+    equal(requestChecksum, 0, "Get Capabilities checksum closes the frame")
+
+    func capabilityReply(_ text: String, offset: Int, opcode: UInt8 = 0xE3) -> [UInt8] {
+        let payload = [opcode, UInt8(offset >> 8), UInt8(offset & 0xFF)] + Array(text.utf8)
+        var reply: [UInt8] = [0x6E, 0x80 | UInt8(payload.count)]
+        reply.append(contentsOf: payload)
+        var checksum: UInt8 = 0x50 ^ reply[0] ^ reply[1]
+        for byte in payload {
+            checksum ^= byte
+        }
+        reply.append(checksum)
+        return reply
+    }
+
+    equal(DDC.parseCapabilitiesReply(capabilityReply("vcp(60(11 12))", offset: 0), offset: 0),
+          .fragment("vcp(60(11 12))"), "Capabilities fragment parses")
+    equal(DDC.parseCapabilitiesReply(capabilityReply("", offset: 12), offset: 12),
+          .fragment(""), "Empty fragment is the end marker")
+    equal(DDC.parseCapabilitiesReply(capabilityReply("abc", offset: 4), offset: 0),
+          .invalid, "Wrong echoed offset is rejected")
+    equal(DDC.parseCapabilitiesReply(capabilityReply("abc", offset: 0, opcode: 0xE2), offset: 0),
+          .invalid, "Wrong capabilities opcode is rejected")
+    var badCapabilityChecksum = capabilityReply("abc", offset: 0)
+    badCapabilityChecksum[badCapabilityChecksum.count - 1] ^= 0xFF
+    equal(DDC.parseCapabilitiesReply(badCapabilityChecksum, offset: 0),
+          .invalid, "Bad capabilities checksum is rejected")
+    equal(DDC.parseCapabilitiesReply(Array(capabilityReply("abc", offset: 0).dropLast()), offset: 0),
+          .invalid, "Truncated capabilities reply is rejected")
+    equal(DDC.parseCapabilitiesReply([], offset: 0), .invalid,
+          "Empty capabilities reply is rejected")
+
+    var requestedOffsets: [Int] = []
+    var fragments = ["(prot(monitor)", "vcp(60(0F 11", " 12 1B)))"]
+    let assembled = try DDC.assembleCapabilities { offset in
+        requestedOffsets.append(offset)
+        return fragments.isEmpty ? "" : fragments.removeFirst()
+    }
+    equal(assembled, "(prot(monitor)vcp(60(0F 11 12 1B)))",
+          "Capabilities fragments reassemble across packets")
+    let fragmentLengths = ["(prot(monitor)", "vcp(60(0F 11", " 12 1B)))"].map { $0.utf8.count }
+    equal(requestedOffsets,
+          [0, fragmentLengths[0], fragmentLengths[0] + fragmentLengths[1],
+           fragmentLengths.reduce(0, +)],
+          "Offsets advance by fragment length and end with an empty request")
+    do {
+        _ = try DDC.assembleCapabilities(maxBytes: 5) { _ in "abcdef" }
+        check(false, "Capabilities over the byte bound throws")
+    } catch {
+        check(true, "Capabilities over the byte bound throws")
+    }
+    do {
+        _ = try DDC.assembleCapabilities(maxPackets: 2) { _ in "a" }
+        check(false, "Capabilities over the packet bound throws")
+    } catch {
+        check(true, "Capabilities over the packet bound throws")
+    }
+
+    return runCapabilityValueTests(passed: passed, failed: failed)
+}
+
+private func runCapabilityValueTests(passed: Int, failed: Int) -> Int {
+    var passed = passed
+    var failed = failed
+
+    func check(_ condition: Bool, _ label: String) {
+        if condition {
+            passed += 1
+        } else {
+            failed += 1
+            print("FAIL: \(label)")
+        }
+    }
+
+    func equal<T: Equatable>(_ actual: T, _ expected: T, _ label: String) {
+        check(actual == expected, "\(label): got \(actual), expected \(expected)")
+    }
+
+    equal(DDC.inputValues(fromCapabilities: "(prot(monitor)type(lcd)vcp(02 04 60(0F 11 12 1B) 62))"),
+          [0x0F, 0x11, 0x12, 0x1B], "VCP 0x60 values parse from capabilities")
+    equal(DDC.inputValues(fromCapabilities: "vcp(60(11..13))"),
+          [0x11, 0x12, 0x13], "Inclusive capability ranges expand")
+    equal(DDC.inputValues(fromCapabilities: "vcp(60(0f 1b 0f))"),
+          [0x0F, 0x1B], "Capability values are case-insensitive and deduplicated")
+    equal(DDC.inputValues(fromCapabilities: "vcp(60 62)"), nil,
+          "VCP 0x60 without a value list has no supported list")
+    equal(DDC.inputValues(fromCapabilities: "vcp(62(11 12))"), nil,
+          "No VCP 0x60 entry falls back")
+    equal(DDC.inputValues(fromCapabilities: "model(vcp(60(11)))"), nil,
+          "Nested vcp text is not a top-level capability group")
+    equal(DDC.inputValues(fromCapabilities: "vcp("), nil,
+          "Unclosed capability group is ignored")
+    equal(DDC.inputValues(fromCapabilities: "vcp(60())"), nil,
+          "An empty 0x60 value list falls back")
+    equal(DDC.inputValues(fromCapabilities: "vcp(60(11..10))"), nil,
+          "A descending range is ignored")
+    equal(DDC.inputValues(fromCapabilities: "vcp(60(1 2 1B))"),
+          [0x01, 0x02, 0x1B], "Single-digit capability values parse")
+
     print("DDC tests: \(passed) passed, \(failed) failed")
     return failed
 }
