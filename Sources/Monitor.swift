@@ -66,6 +66,23 @@ enum MonitorEffect: Equatable {
     case notifyUnconfirmedHandoff
 }
 
+struct NotificationSettingsRefresh {
+    private var latest = 0
+    private var requestPending = false
+
+    mutating func begin(requestIfNeeded: Bool) -> Int {
+        latest += 1
+        requestPending = requestPending || requestIfNeeded
+        return latest
+    }
+
+    mutating func accept(_ query: Int) -> Bool? {
+        guard query == latest else { return nil }
+        defer { requestPending = false }
+        return requestPending
+    }
+}
+
 enum AppText {
     static func roleTitle(_ role: PeripheralRole) -> String {
         switch role {

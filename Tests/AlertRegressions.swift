@@ -277,7 +277,12 @@ func testAlertRegressions(_ t: AppTestRunner) {
          "a denied attempt waits for refreshed authorization")
 
     _ = permission.beginSwitch(at: base.addingTimeInterval(4.2))
+    var refresh = NotificationSettingsRefresh()
+    let oldDenial = refresh.begin(requestIfNeeded: true)
+    let grant = refresh.begin(requestIfNeeded: false)
+    t.equal(refresh.accept(grant), true, "the latest refresh preserves a pending permission request")
     permission.notificationsAuthorized = true
+    if refresh.accept(oldDenial) != nil { permission.notificationsAuthorized = false }
     _ = permission.switchFailed(at: base.addingTimeInterval(5))
     t.ok(permission.scanSucceeded(names(.keyboard, .mouse), at: base.addingTimeInterval(6)).isEmpty,
          "a permission grant during handoff does not alert before monitoring resumes")
@@ -291,6 +296,11 @@ func testAlertRegressions(_ t: AppTestRunner) {
     _ = permission.scanSucceeded(names(.keyboard, .mouse, .webcam), at: base.addingTimeInterval(12.1))
     t.ok(permission.scanSucceeded(names(.keyboard, .mouse, .webcam), at: base.addingTimeInterval(13)).isEmpty,
          "authorization does not replay a recovered device")
+
+    let oldGrant = refresh.begin(requestIfNeeded: false)
+    let denial = refresh.begin(requestIfNeeded: false)
+    t.equal(refresh.accept(denial), false, "a settings refresh does not request permission again")
+    t.equal(refresh.accept(oldGrant), nil, "an older authorization grant cannot override a newer denial")
 
     var awayRearm = MonitorEngine(roles: roles, timing: timing, start: base)
     _ = awayRearm.scanSucceeded(names(.keyboard, .mouse, .webcam), at: base)

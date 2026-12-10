@@ -22,6 +22,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
     private var lastReportTitle: String?
 
     private var notificationStatus: UNAuthorizationStatus = .notDetermined
+    private var notificationRefresh = NotificationSettingsRefresh()
     private weak var notificationsItem: NSMenuItem?
     private var loginError: String?
 
@@ -222,8 +223,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
     // MARK: - Notifications
 
     private func refreshNotificationStatus(requestIfNeeded: Bool = false) {
+        let query = notificationRefresh.begin(requestIfNeeded: requestIfNeeded)
         UNUserNotificationCenter.current().getNotificationSettings { settings in
             DispatchQueue.main.async {
+                guard let requestIfNeeded = self.notificationRefresh.accept(query) else { return }
                 let deliverable: Bool
                 switch settings.authorizationStatus {
                 case .authorized, .provisional, .ephemeral:
