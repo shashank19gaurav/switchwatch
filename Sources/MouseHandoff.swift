@@ -7,8 +7,8 @@
 // device selection and the single-write bound are unchanged. The CLI, its
 // watchdog and the self-test entry point were removed in favour of the
 // `MouseHandoff` facade at the bottom of this file. One deliberate semantic
-// change: a mouse already reporting the Windows channel is an error there, so
-// a normal return always means one write was accepted.
+// change: a mouse not on the Mac channel is an error there, so a normal return
+// always means one write was accepted.
 //
 // `info()` and `switchToWindows()` block: IOHIDDeviceSetReport has no caller
 // timeout. Run them from a bounded headless subprocess of the app binary and
@@ -638,6 +638,10 @@ enum MouseHandoff {
     /// kills it after this long. IOHIDDeviceSetReport has no caller timeout.
     static let maximumRuntimeSeconds: TimeInterval = 15
 
+    /// MX Master 3 Easy-Switch slot for the Mac host, one-based. Shared with
+    /// the workflow preflight so both check the same channel.
+    static let macChannelOneBased = 2
+
     /// MX Master 3 Easy-Switch slot for the Windows host, one-based.
     static let windowsChannelOneBased = 1
 
@@ -649,7 +653,8 @@ enum MouseHandoff {
     /// Sends one HID++ setCurrentHost for the Windows slot. A normal return
     /// means the driver accepted the write, so it was sent; reconnection to
     /// Windows cannot be confirmed here. Throws without writing if the mouse
-    /// already reports the Windows channel, or if the write is rejected.
+    /// is not on the Mac channel (2) immediately before the write, or if the
+    /// write is rejected.
     static func switchToWindows() throws {
         try switchToWindows(backend: IOHIDBackend())
     }
@@ -665,14 +670,18 @@ enum MouseHandoff {
         defer { target.session.close() }
 
         let initial = try readHostInfo(target.session, product: target.candidate.product)
+        // Re-read immediately before the only write: the mouse must still be
+        // on the Mac channel, or the handoff would start from the wrong host.
         // A normal return means a write was accepted and is therefore sent.
-        // Already reporting Windows is not a sent command: the mouse is still
-        // visible to the Mac, so report the inconsistent state instead.
-        guard initial.currentOneBased != windowsChannelOneBased else {
+        guard initial.currentOneBased == macChannelOneBased else {
+            let state = initial.currentOneBased == windowsChannelOneBased
+                ? "already reports the Windows Easy-Switch channel \(windowsChannelOneBased)"
+                : "reports Easy-Switch channel \(initial.currentOneBased)"
             throw MouseHandoffError(
-                message: "The mouse already reports the Windows Easy-Switch "
-                    + "channel; no host change was sent. If it is still connected "
-                    + "to the Mac, switch it with the underside Easy-Switch button.",
+                message: "The mouse \(state); it must be on channel "
+                    + "\(macChannelOneBased) (Mac) immediately before the host "
+                    + "change. No host change was sent. Switch it with the "
+                    + "underside Easy-Switch button and retry.",
                 code: 1)
         }
 

@@ -147,11 +147,93 @@ private func testConfig(_ t: AppTestRunner) throws {
             of: "\"vendorID\": 1, \"productID\": 2",
             with: "\"vendorID\": 0, \"productID\": 2"))
         try ConfigLoader.validate(placeholder)
-        t.ok(false, "placeholder peripheral ID accepted")
-    } catch let issue as ConfigIssue {
-        t.ok(issue.description.contains("replace the sample placeholders"), "placeholder peripheral rejected")
+        t.ok(placeholder.peripherals.byRole[.keyboard] == nil,
+             "an unusable keyboard ID is filtered out of the role map")
+        t.ok(placeholder.peripherals.roleIssues[.keyboard]?.contains("replace the sample placeholders") == true,
+             "an unusable keyboard keeps a visible role-level issue")
+        t.equal(placeholder.peripherals.roleIssues.count, 1,
+                "only the unusable role is reported")
+        t.ok(placeholder.combinedReady,
+             "displays and the valid mouse stay usable with a bad keyboard role")
     } catch {
         t.ok(false, "placeholder peripheral threw unexpected \(error)")
+    }
+
+    do {
+        let padded = try decodeConfig(validJSON.replacingOccurrences(
+            of: "\"serial\": \"RIGHT456\"",
+            with: "\"serial\": \" LEFT123 \""))
+        try ConfigLoader.validate(padded)
+        t.ok(false, "a padded alias of another display serial was accepted")
+    } catch let issue as ConfigIssue {
+        t.ok(issue.description.contains("leading or trailing whitespace"),
+             "a padded serial is rejected instead of aliasing another display")
+    } catch {
+        t.ok(false, "padded serial threw unexpected \(error)")
+    }
+
+    do {
+        let malformedRole = try decodeConfig(validJSON.replacingOccurrences(
+            of: "\"keyboard\": {\"vendorID\": 1, \"productID\": 2}",
+            with: "\"keyboard\": {\"vendorID\": \"perixx\"}"))
+        try ConfigLoader.validate(malformedRole)
+        t.ok(malformedRole.peripherals.byRole[.keyboard] == nil,
+             "a malformed keyboard decodes to no usable ID")
+        t.ok(malformedRole.peripherals.roleIssues[.keyboard]?.contains("missing or malformed") == true,
+             "a malformed keyboard is a visible role-level issue")
+        t.equal(malformedRole.peripherals.byRole.count, 2,
+                "a malformed keyboard leaves the mouse and webcam roles usable")
+        t.ok(malformedRole.combinedReady,
+             "a malformed keyboard does not disable the combined command")
+    } catch {
+        t.ok(false, "malformed peripheral role threw unexpected \(error)")
+    }
+
+    do {
+        let badWebcam = try decodeConfig(validJSON.replacingOccurrences(
+            of: "\"vendorID\": 3, \"productID\": 4",
+            with: "\"vendorID\": 70000, \"productID\": 4"))
+        try ConfigLoader.validate(badWebcam)
+        t.ok(badWebcam.peripherals.byRole[.webcam] == nil,
+             "an out-of-range webcam ID is filtered")
+        t.ok(badWebcam.peripherals.roleIssues[.webcam]?.contains("1 through 65535") == true,
+             "an out-of-range webcam is a visible role-level issue")
+        t.ok(badWebcam.peripherals.byRole[.keyboard] != nil
+            && badWebcam.peripherals.byRole[.mouse] != nil,
+            "other peripheral roles remain usable")
+    } catch {
+        t.ok(false, "out-of-range peripheral threw unexpected \(error)")
+    }
+
+    do {
+        let noPeripherals = try decodeConfig("""
+        {"displays": [
+          {"role": "monitor1", "name": "Left", "serial": "LEFT123", "macInput": 27, "windowsInput": 17},
+          {"role": "monitor2", "name": "Right", "serial": "RIGHT456", "macInput": 17, "windowsInput": 27}
+        ]}
+        """)
+        try ConfigLoader.validate(noPeripherals)
+        t.equal(noPeripherals.peripherals.roleIssues.count, 3,
+                "a missing peripherals block reports one issue per role")
+        t.ok(noPeripherals.peripherals.byRole.isEmpty,
+             "a missing peripherals block configures no roles")
+        t.equal(noPeripherals.display(.monitor1)?.serial, "LEFT123",
+                "displays stay usable without peripheral settings")
+    } catch {
+        t.ok(false, "missing peripherals threw unexpected \(error)")
+    }
+
+    do {
+        let badMouse = try decodeConfig(validJSON.replacingOccurrences(
+            of: "\"mouse\": {\"vendorID\": 1133, \"productID\": 45091}",
+            with: "\"mouse\": {\"vendorID\": 0, \"productID\": 0}"))
+        try ConfigLoader.validate(badMouse)
+        t.ok(!badMouse.combinedReady,
+             "an unusable mouse role blocks the combined command")
+        t.ok(badMouse.combinedBlockers.contains { $0.contains("046D:B023") },
+             "the blocked combined command names the fixed mouse target")
+    } catch {
+        t.ok(false, "bad mouse role threw unexpected \(error)")
     }
 
     let unknownPort = try decodeConfig(validJSON.replacingOccurrences(
@@ -188,18 +270,29 @@ private func testConfig(_ t: AppTestRunner) throws {
         t.ok(AppText.describe(error).contains("not valid JSON"), "malformed config is rejected")
     }
 
-    let root = ProcessInfo.processInfo.environment["DESK_HANDOFF_ROOT"]
-        ?? FileManager.default.currentDirectoryPath
-    let sampleURL = URL(fileURLWithPath: root).appendingPathComponent("config.sample.json")
-    let sample = try decodeConfig(String(decoding: Data(contentsOf: sampleURL), as: UTF8.self))
+    let sample = try decodeConfig(sampleConfigJSON())
+    try ConfigLoader.validate(sample)
     t.equal(sample.display(.monitor1)?.windowsInput, nil, "sample leaves the Monitor 1 Windows port unset")
     t.ok((sample.display(.monitor1)?.serial ?? "").contains("PLACEHOLDER"), "sample serials are placeholders")
-    do {
-        try ConfigLoader.validate(sample)
-        t.ok(false, "sample placeholders validated as real hardware")
-    } catch {
-        t.ok(true, "sample placeholders must be replaced before use")
+    t.equal(sample.peripherals.roleIssues.count, 2,
+            "sample keyboard and webcam placeholders are role-level issues")
+    t.ok(sample.peripherals.byRole[.mouse] != nil, "sample keeps the MX mouse role usable")
+    t.ok(!sample.combinedReady, "sample combined command stays blocked without the Monitor 1 port")
+    if Bundle.main.bundleURL.pathExtension == "app" {
+        t.ok(Bundle.main.url(forResource: "config.sample", withExtension: "json") != nil,
+             "the app bundle ships config.sample.json as a resource")
     }
+}
+
+/// The sample ships in Contents/Resources so `--run-tests` works when the
+/// bundle runs outside the checkout. Standalone swiftc builds fall back to the
+/// checkout or DESK_HANDOFF_ROOT.
+private func sampleConfigJSON() throws -> String {
+    let root = ProcessInfo.processInfo.environment["DESK_HANDOFF_ROOT"]
+        ?? FileManager.default.currentDirectoryPath
+    let url = Bundle.main.url(forResource: "config.sample", withExtension: "json")
+        ?? URL(fileURLWithPath: root).appendingPathComponent("config.sample.json")
+    return String(decoding: try Data(contentsOf: url), as: UTF8.self)
 }
 
 // MARK: - Workflow tests
@@ -259,6 +352,10 @@ private func testWorkflow(_ t: AppTestRunner) {
         makeDisplay("M1-SERIAL", "Monitor 1"),
     ]
 
+    t.equal(HandoffWorkflow.macMouseChannel, 2, "preflight requires Mac Easy-Switch channel 2")
+    t.equal(HandoffWorkflow.macMouseChannel, MouseHandoff.macChannelOneBased,
+            "preflight and the HID++ child share the Mac channel constant")
+
     let both = WorkflowFake(displays: displays)
     let bothReport = HandoffWorkflow(config: makeConfig(), hardware: both.hardware()).runCombined()
     t.ok(bothReport.mouseCommandSent, "combined sends the mouse command")
@@ -299,6 +396,15 @@ private func testWorkflow(_ t: AppTestRunner) {
          "wrong mouse channel is named")
     t.ok(wrongChannel.setCalls.isEmpty, "no writes when the mouse is on the wrong channel")
     t.equal(wrongChannel.mouseSwitches, 0, "no mouse host change when preflight fails")
+
+    let thirdChannel = WorkflowFake(displays: displays)
+    thirdChannel.mouseCurrent = 3
+    let thirdChannelReport = HandoffWorkflow(config: makeConfig(), hardware: thirdChannel.hardware()).runCombined()
+    t.ok(thirdChannelReport.failed, "a mouse on channel 3 fails preflight")
+    t.ok(thirdChannelReport.steps.contains { $0.detail.contains("Easy-Switch channel 3") },
+         "channel 3 is named")
+    t.ok(thirdChannel.setCalls.isEmpty, "no display writes when the mouse is on channel 3")
+    t.equal(thirdChannel.mouseSwitches, 0, "no mouse host change when the mouse is on channel 3")
 
     let shortHosts = WorkflowFake(displays: displays)
     shortHosts.mouseHosts = 1
@@ -657,6 +763,119 @@ private func testMouseService(_ t: AppTestRunner) throws {
     }
 }
 
+private func testDDCTimeoutStopsHandoff(_ t: AppTestRunner) {
+    let runner = FakeProcessRunner()
+    runner.error = ProcessRunError.timedOut(15)
+    let service = DDCService(executable: URL(fileURLWithPath: "/tmp/DeskHandoff"), runner: runner)
+    let fake = WorkflowFake(displays: [
+        makeDisplay("M1-SERIAL", "Monitor 1"),
+        makeDisplay("M2-SERIAL", "Monitor 2"),
+    ])
+    var hardware = fake.hardware()
+    hardware.setInput = { try service.setInput(serial: $0, input: $1) }
+
+    let report = HandoffWorkflow(config: makeConfig(), hardware: hardware).runCombined()
+    t.equal(runner.invocations.map { $0.1 }, [["--ddc-set", "M2-SERIAL", "27"]],
+            "a timed-out DDC child runs once and skips Monitor 1")
+    t.equal(report.steps.last?.status, .unverified, "a timed-out Set is reported as unverified")
+    t.equal(fake.mouseSwitches, 0, "a timed-out Set never starts the mouse switch")
+
+    runner.error = nil
+    runner.output = ProcessOutput(status: 3, stdout: "", stderr: "DDC error: last readback 0x1111\n")
+    let unconfirmed = HandoffWorkflow(config: makeConfig(), hardware: hardware).runCombined()
+    t.equal(unconfirmed.steps.last?.status, .unverified, "a child readback failure stays unverified")
+    t.ok(unconfirmed.summary.contains("0x1111"), "the child preserves the last readback")
+
+    runner.output = ProcessOutput(status: 0, stdout: "", stderr: "")
+    let emptyReply = HandoffWorkflow(config: makeConfig(), hardware: hardware).runCombined()
+    t.equal(emptyReply.steps.last?.status, .unverified, "a zero exit alone cannot verify a Set")
+    t.equal(fake.mouseSwitches, 0, "an unverified reply never starts the mouse switch")
+    t.equal(DDCChild.run(["--ddc-set", "M2-SERIAL", "0"]), 2, "the child rejects an unsupported input")
+    t.equal(DDCChild.run(["--ddc-set", " M2-SERIAL", "27"]), 2, "the child rejects a padded serial")
+}
+
+// MARK: - Headless argument tests
+
+private func testHeadlessArguments(_ t: AppTestRunner) {
+    t.ok(Headless.run([]) == nil, "no arguments launches the GUI")
+    t.ok(Headless.run(["-psn_0_123"]) == nil,
+         "Finder launch metadata still launches the GUI")
+    t.ok(Headless.run(["-psn_bogus"]) == 2,
+         "Finder-looking metadata without numeric parts does not launch the GUI")
+    t.ok(Headless.run(["-psn_-1_2"]) == 2,
+         "signed numbers in Finder metadata do not launch the GUI")
+    t.ok(Headless.run(["-psn_0_123", "--diag"]) == 2,
+         "Finder metadata plus a headless flag exits with usage")
+    t.ok(Headless.run(["--bogus"]) == 2, "an unknown headless flag exits with usage")
+    t.ok(Headless.run(["bogus"]) == 2, "a positional argument does not launch the GUI")
+    t.ok(Headless.run(["--diag", "extra"]) == 2, "--diag rejects extra arguments")
+}
+
+// MARK: - Diagnostic tests
+
+private func testDiagnostics(_ t: AppTestRunner) throws {
+    let directory = FileManager.default.temporaryDirectory
+        .appendingPathComponent("desk-handoff-diag-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+
+    func writeConfig(_ name: String, _ json: String) throws -> URL {
+        let url = directory.appendingPathComponent(name)
+        try Data(json.utf8).write(to: url)
+        return url
+    }
+
+    let validConfigJSON = """
+    {"displays": [
+      {"role": "monitor1", "name": "Left", "serial": "LEFT123", "macInput": 27, "windowsInput": 17},
+      {"role": "monitor2", "name": "Right", "serial": "RIGHT456", "macInput": 17, "windowsInput": 27}
+    ],
+     "peripherals": {
+       "keyboard": {"vendorID": 1, "productID": 2},
+       "mouse": {"vendorID": 1133, "productID": 45091},
+       "webcam": {"vendorID": 3, "productID": 4}
+     }}
+    """
+
+    var inventoryRuns = 0
+    let sources = Headless.DiagnosticSources(
+        displays: {
+            inventoryRuns += 1
+            return [makeDisplay("LEFT123", "Left"), makeDisplay("RIGHT456", "Right")]
+        },
+        readInput: { _ in 0x1B },
+        peripherals: { expected in
+            Dictionary(uniqueKeysWithValues: expected.keys.map { ($0, "fake") })
+        },
+        mouseInfo: { HostInfo(hosts: 3, currentZeroBased: 1) })
+
+    let missing = Headless.runDiagnostics(
+        configURL: directory.appendingPathComponent("missing.json"), sources: sources)
+    t.equal(missing, 1, "diagnostics exits nonzero for a missing config")
+    t.equal(inventoryRuns, 1, "diagnostics still inventories displays without a config")
+
+    inventoryRuns = 0
+    let malformedURL = try writeConfig("malformed.json", "{")
+    let malformed = Headless.runDiagnostics(configURL: malformedURL, sources: sources)
+    t.equal(malformed, 1, "diagnostics exits nonzero for malformed JSON")
+    t.equal(inventoryRuns, 1, "diagnostics still inventories displays with malformed JSON")
+
+    inventoryRuns = 0
+    let invalidRoleURL = try writeConfig(
+        "invalid-role.json",
+        validConfigJSON.replacingOccurrences(
+            of: "\"vendorID\": 3, \"productID\": 4",
+            with: "\"vendorID\": 0, \"productID\": 4"))
+    let invalidRole = Headless.runDiagnostics(configURL: invalidRoleURL, sources: sources)
+    t.equal(invalidRole, 1, "diagnostics exits nonzero for an unusable peripheral role")
+    t.equal(inventoryRuns, 1, "diagnostics still inventories displays with an invalid role")
+
+    inventoryRuns = 0
+    let validURL = try writeConfig("valid.json", validConfigJSON)
+    let valid = Headless.runDiagnostics(configURL: validURL, sources: sources)
+    t.equal(valid, 0, "diagnostics exits zero for a valid config and successful inventory")
+}
+
 // MARK: - Suite entry point
 
 /// Returns 0 on success, or the number of failed checks. The headless test
@@ -669,5 +888,9 @@ func runAppTests() throws -> Int {
     testMonitor(t)
     testGating(t)
     try testMouseService(t)
+    testDDCTimeoutStopsHandoff(t)
+    testHeadlessArguments(t)
+    try testDiagnostics(t)
+    testAlertRegressions(t)
     return t.finish()
 }

@@ -15,9 +15,10 @@ struct HandoffHardware {
         runner: ProcessRunning = LiveProcessRunner()
     ) -> HandoffHardware {
         let mouse = MouseService(executable: executable, runner: runner)
+        let ddc = DDCService(executable: executable, runner: runner)
         return HandoffHardware(
-            displays: { try DDC.displays() },
-            setInput: { try DDC.setInput(serial: $0, input: $1) },
+            displays: { try ddc.displays() },
+            setInput: { try ddc.setInput(serial: $0, input: $1) },
             mouseInfo: { try mouse.info() },
             mouseSwitch: { try mouse.switchToWindows() })
     }
@@ -100,7 +101,8 @@ struct HandoffWorkflow {
     /// host change last.
     static let writeOrder: [DisplayRole] = [.monitor2, .monitor1]
     /// MX Master 3 Easy-Switch slots from the desk design: 2 = Mac, 1 = Windows.
-    static let macMouseChannel = 2
+    /// The Mac slot is shared with the HID++ child's immediate pre-write check.
+    static let macMouseChannel = MouseHandoff.macChannelOneBased
     static let windowsMouseChannel = MouseHandoff.windowsChannelOneBased
 
     func runCombined() -> HandoffReport {
@@ -170,7 +172,7 @@ struct HandoffWorkflow {
             report.steps.append(.init(
                 title: "Preflight",
                 status: .failed,
-                detail: "Mouse reports \(info.hosts) Easy-Switch channel(s); channels 2 (Mac) and 1 (Windows) are required. Nothing was written."))
+                detail: "Mouse reports \(info.hosts) Easy-Switch channel(s); channels \(Self.macMouseChannel) (Mac) and \(Self.windowsMouseChannel) (Windows) are required. Nothing was written."))
             return report
         }
         guard info.currentOneBased == Self.macMouseChannel else {
@@ -250,8 +252,7 @@ struct HandoffWorkflow {
     }
 
     private static func status(for error: Error) -> StepStatus {
-        guard let ddcError = error as? DDCError else { return .failed }
-        if case .verificationFailed = ddcError { return .unverified }
+        if let ddcError = error as? DDCServiceError, case .unverified = ddcError { return .unverified }
         return .failed
     }
 }

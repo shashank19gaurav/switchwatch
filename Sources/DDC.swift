@@ -11,7 +11,7 @@
 import Foundation
 import IOKit
 
-public struct Display: Equatable {
+public struct Display: Codable, Equatable {
     public let serial: String
     public let name: String
 
@@ -173,41 +173,51 @@ public enum DDC {
 
     private static func identifiedSinks() throws -> [IdentifiedSink] {
         let api = try IOAVServiceAPI.functions()
-        guard let matching = IOServiceMatching("DCPAVServiceProxy") else {
-            throw DDCError.communication(kIOReturnError, "match DCPAVServiceProxy")
-        }
-        var iterator: io_iterator_t = 0
-        guard IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator) == KERN_SUCCESS else {
-            throw DDCError.communication(kIOReturnError, "enumerate DCPAVServiceProxy")
-        }
-        defer { IOObjectRelease(iterator) }
-
+        let proxies = try externalProxies()
+        defer { proxies.forEach { IOObjectRelease($0) } }
         var sinks: [IdentifiedSink] = []
-        while true {
-            let proxy = IOIteratorNext(iterator)
-            if proxy == 0 {
-                break
-            }
-            var retained = false
-            defer { if !retained { IOObjectRelease(proxy) } }
-            guard registryString(proxy, "Location") == "External" else {
-                continue
-            }
-            guard let av = api.create(nil, proxy) else {
-                continue
-            }
+        for proxy in proxies {
+            guard let av = api.create(nil, proxy) else { continue }
             defer { releaseIOAVService(av) }
             guard let edid = readEDID(api, av), let serial = edidDescriptor(edid, tag: 0xFF) else {
                 continue
             }
+            IOObjectRetain(proxy)
             sinks.append(IdentifiedSink(
                 proxy: proxy,
                 serial: serial,
                 name: edidDescriptor(edid, tag: 0xFC) ?? "Unknown Display"
             ))
-            retained = true
         }
         return sinks
+    }
+
+    private static func externalProxies() throws -> [io_service_t] {
+        guard let matching = IOServiceMatching("DCPAVServiceProxy") else {
+            throw DDCError.communication(kIOReturnError, "match DCPAVServiceProxy")
+        }
+        var iterator: io_iterator_t = 0
+        let status = IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator)
+        guard status == KERN_SUCCESS else {
+            throw DDCError.communication(status, "enumerate DCPAVServiceProxy")
+        }
+        defer { IOObjectRelease(iterator) }
+
+        var proxies: [io_service_t] = []
+        while true {
+            let proxy = IOIteratorNext(iterator)
+            if proxy == 0 { break }
+            proxies.append(proxy)
+        }
+        guard IOIteratorIsValid(iterator) != 0 else {
+            proxies.forEach { IOObjectRelease($0) }
+            throw DDCError.communication(kIOReturnNotReady, "enumerate DCPAVServiceProxy (registry changed)")
+        }
+        return proxies.filter { proxy in
+            if registryString(proxy, "Location") == "External" { return true }
+            IOObjectRelease(proxy)
+            return false
+        }
     }
 
     static func uniqueIndex(for serial: String, in serials: [String]) throws -> Int {

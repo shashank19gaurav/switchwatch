@@ -35,18 +35,85 @@ struct DisplayConfig: Codable {
 }
 
 struct PeripheralsConfig: Codable {
-    let keyboard: PeripheralID
-    let mouse: PeripheralID
-    let webcam: PeripheralID
+    let keyboard: PeripheralID?
+    let mouse: PeripheralID?
+    let webcam: PeripheralID?
 
+    init(keyboard: PeripheralID? = nil, mouse: PeripheralID? = nil, webcam: PeripheralID? = nil) {
+        self.keyboard = keyboard
+        self.mouse = mouse
+        self.webcam = webcam
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case keyboard, mouse, webcam
+    }
+
+    /// Each role decodes independently so one missing or malformed role cannot
+    /// fail the config and disable the displays or the other roles.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        keyboard = try? container.decodeIfPresent(PeripheralID.self, forKey: .keyboard)
+        mouse = try? container.decodeIfPresent(PeripheralID.self, forKey: .mouse)
+        webcam = try? container.decodeIfPresent(PeripheralID.self, forKey: .webcam)
+    }
+
+    static func isValid(_ id: PeripheralID) -> Bool {
+        (1...65535).contains(id.vendorID) && (1...65535).contains(id.productID)
+    }
+
+    private var roles: [(PeripheralRole, PeripheralID?)] {
+        [(.keyboard, keyboard), (.mouse, mouse), (.webcam, webcam)]
+    }
+
+    /// Roles with a usable USB ID. Invalid or missing roles are omitted.
     var byRole: [PeripheralRole: PeripheralID] {
-        [.keyboard: keyboard, .mouse: mouse, .webcam: webcam]
+        var result: [PeripheralRole: PeripheralID] = [:]
+        for (role, id) in roles {
+            guard let id = id, Self.isValid(id) else { continue }
+            result[role] = id
+        }
+        return result
+    }
+
+    /// One message per unusable role, for the menu and `--diag`.
+    var roleIssues: [PeripheralRole: String] {
+        var issues: [PeripheralRole: String] = [:]
+        for (role, id) in roles {
+            guard let id = id else {
+                issues[role] = "is missing or malformed; expected {\"vendorID\": …, \"productID\": …}."
+                continue
+            }
+            guard Self.isValid(id) else {
+                issues[role] = "needs a USB VID/PID from 1 through 65535 (vendorID \(id.vendorID), productID \(id.productID)); replace the sample placeholders."
+                continue
+            }
+        }
+        return issues
     }
 }
 
 struct Config: Codable {
     let displays: [DisplayConfig]
     let peripherals: PeripheralsConfig
+
+    init(displays: [DisplayConfig], peripherals: PeripheralsConfig) {
+        self.displays = displays
+        self.peripherals = peripherals
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case displays, peripherals
+    }
+
+    /// A missing or malformed peripherals block leaves the displays usable;
+    /// each role then reports its own issue instead of failing the whole file.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        displays = try container.decode([DisplayConfig].self, forKey: .displays)
+        peripherals = (try? container.decodeIfPresent(
+            PeripheralsConfig.self, forKey: .peripherals)) ?? PeripheralsConfig()
+    }
 
     func display(_ role: DisplayRole) -> DisplayConfig? {
         displays.first { $0.role == role }
@@ -58,8 +125,8 @@ struct Config: Codable {
     /// The combined command is the only path that sends HID++ ChangeHost, so
     /// its mouse must be the exact device MouseHandoff targets.
     var mouseMatchesHandoffTarget: Bool {
-        peripherals.mouse.vendorID == Config.handoffMouseVendorID
-            && peripherals.mouse.productID == Config.handoffMouseProductID
+        peripherals.mouse?.vendorID == Config.handoffMouseVendorID
+            && peripherals.mouse?.productID == Config.handoffMouseProductID
     }
 
     /// The combined command needs a known Windows input for both displays and
@@ -92,10 +159,10 @@ enum ConfigIssue: Error, Equatable, CustomStringConvertible {
     case duplicateDisplayRole(DisplayRole)
     case duplicateSerial(String)
     case emptySerial(DisplayRole)
+    case paddedSerial(DisplayRole)
     case emptyDisplayName(DisplayRole)
     case invalidMacInput(DisplayRole, Int)
     case invalidWindowsInput(DisplayRole, Int)
-    case invalidPeripheral(String, vendorID: Int, productID: Int)
 
     var description: String {
         switch self {
@@ -115,6 +182,8 @@ enum ConfigIssue: Error, Equatable, CustomStringConvertible {
             return "Two displays share the serial \(serial); each display must match a unique EDID serial."
         case .emptySerial(let role):
             return "\(role.rawValue).serial is empty."
+        case .paddedSerial(let role):
+            return "\(role.rawValue).serial has leading or trailing whitespace; use the exact EDID serial."
         case .emptyDisplayName(let role):
             return "\(role.rawValue).name is empty."
         case .invalidMacInput(let role, let value):
@@ -124,8 +193,6 @@ enum ConfigIssue: Error, Equatable, CustomStringConvertible {
                 return "monitor1.windowsInput \(value) must be unset, HDMI 1 (17) or HDMI 2 (18)."
             }
             return "monitor2.windowsInput \(value) must be unset or USB-C (27)."
-        case .invalidPeripheral(let role, let vendorID, let productID):
-            return "peripherals.\(role) needs a USB VID/PID above 0 (vendorID \(vendorID), productID \(productID)); replace the sample placeholders."
         }
     }
 }
@@ -177,11 +244,17 @@ enum ConfigLoader {
             if display.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 throw ConfigIssue.emptyDisplayName(display.role)
             }
-            if display.serial.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let serial = display.serial.trimmingCharacters(in: .whitespacesAndNewlines)
+            if serial.isEmpty {
                 throw ConfigIssue.emptySerial(display.role)
             }
-            if !serials.insert(display.serial).inserted {
-                throw ConfigIssue.duplicateSerial(display.serial)
+            // DDC trims at the matching boundary; reject padding so two roles
+            // can never resolve to the same physical display.
+            guard serial == display.serial else {
+                throw ConfigIssue.paddedSerial(display.role)
+            }
+            if !serials.insert(serial).inserted {
+                throw ConfigIssue.duplicateSerial(serial)
             }
             if HandoffInput(rawValue: display.macInput) == nil {
                 throw ConfigIssue.invalidMacInput(display.role, display.macInput)
@@ -193,17 +266,6 @@ enum ConfigLoader {
                 guard allowed.contains(where: { $0.rawValue == windowsInput }) else {
                     throw ConfigIssue.invalidWindowsInput(display.role, windowsInput)
                 }
-            }
-        }
-
-        let peripherals: [(String, Int, Int)] = [
-            ("keyboard", config.peripherals.keyboard.vendorID, config.peripherals.keyboard.productID),
-            ("mouse", config.peripherals.mouse.vendorID, config.peripherals.mouse.productID),
-            ("webcam", config.peripherals.webcam.vendorID, config.peripherals.webcam.productID),
-        ]
-        for (role, vendorID, productID) in peripherals {
-            guard (1...65535).contains(vendorID), (1...65535).contains(productID) else {
-                throw ConfigIssue.invalidPeripheral(role, vendorID: vendorID, productID: productID)
             }
         }
     }

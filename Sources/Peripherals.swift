@@ -176,6 +176,10 @@ enum Peripherals {
             if entry == 0 { break }
             entries.append(entry)
         }
+        guard IOIteratorIsValid(iterator) != 0 else {
+            entries.forEach { IOObjectRelease($0) }
+            throw PeripheralSnapshotError.enumerationFailed(className, kIOReturnNotReady)
+        }
         return entries
     }
 

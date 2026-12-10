@@ -3,7 +3,7 @@ import Foundation
 import ServiceManagement
 import UserNotifications
 
-final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotificationCenterDelegate {
     private let statusItem: NSStatusItem
     private let menu = NSMenu()
     private let hardwareQueue = DispatchQueue(label: "desk-handoff.commands")
@@ -22,7 +22,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var lastReportTitle: String?
 
     private var notificationStatus: UNAuthorizationStatus = .notDetermined
-    private var notificationsAuthorized = false
+    private var notificationsDeliverable = false
+    private weak var notificationsItem: NSMenuItem?
     private var loginError: String?
 
     override init() {
@@ -35,9 +36,23 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.autoenablesItems = false
         menu.delegate = self
         statusItem.menu = menu
+        UNUserNotificationCenter.current().delegate = self
         loadConfig()
         refreshNotificationStatus(requestIfNeeded: true)
         refreshUI()
+    }
+
+    /// Menu-only app: show notifications even while it is frontmost.
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .sound])
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        refreshNotificationStatus()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -56,8 +71,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let loaded = try ConfigLoader.load()
             config = loaded
             configError = nil
+            // Only roles with a valid configured identity are monitored;
+            // invalid ones are reported from roleIssues in the menu.
+            let roles = PeripheralRole.allCases.filter { loaded.peripherals.byRole[$0] != nil }
             engine = MonitorEngine(
-                roles: PeripheralRole.allCases,
+                roles: roles,
                 timing: MonitorTiming(),
                 start: Date())
             startPolling()
@@ -84,12 +102,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// command queue, so it keeps observing devices while a handoff runs.
     private func poll() {
         guard config != nil, engine != nil else { return }
-        updateEngine { $0.tick(at: Date()) }
+        // Do not advance deadlines while a scan is in flight: its result may
+        // still confirm departure with a sample taken inside the window, and
+        // rearming first would discard that evidence.
+        if !scanInFlight {
+            updateEngine { $0.tick(at: Date()) }
+        }
         guard !scanInFlight else { return }
         guard let expected = config?.peripherals.byRole else { return }
         scanInFlight = true
         let generation = scanGeneration
         scanQueue.async {
+            // Sampled on this queue so the engine can tell whether the scan
+            // observed the mouse after the handoff command returned.
+            let sampledAt = Date()
             let result: Result<[PeripheralRole: String], Error>
             do {
                 result = .success(try Peripherals.snapshot(expected: expected))
@@ -97,12 +123,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 result = .failure(error)
             }
             DispatchQueue.main.async {
-                self.scanInFlight = false
                 guard generation == self.scanGeneration else { return }
+                self.scanInFlight = false
                 let now = Date()
                 switch result {
                 case .success(let names):
-                    self.updateEngine { $0.scanSucceeded(names, at: now) }
+                    self.updateEngine { $0.scanSucceeded(names, startedAt: sampledAt, at: now) }
                 case .failure(let error):
                     self.updateEngine { $0.scanFailed(AppText.describe(error), at: now) }
                 }
@@ -144,19 +170,24 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let workflow = HandoffWorkflow(config: config, hardware: hardware)
         hardwareQueue.async {
             let report = workflow.runCombined()
+            let finishedAt = Date()
             DispatchQueue.main.async {
-                self.finish(report: report, title: "Switch to Windows", combined: true)
+                self.finish(
+                    report: report,
+                    title: "Switch to Windows",
+                    combined: true,
+                    finishedAt: finishedAt)
             }
         }
     }
 
-    private func finish(report: HandoffReport, title: String, combined: Bool) {
+    private func finish(report: HandoffReport, title: String, combined: Bool, finishedAt: Date = Date()) {
         busy = false
         lastReport = report
         lastReportTitle = title
         if combined {
             if report.mouseCommandSent {
-                updateEngine { $0.switchSucceeded(at: Date()) }
+                updateEngine { $0.switchSucceeded(at: finishedAt) }
             } else {
                 updateEngine { $0.switchFailed(at: Date()) }
             }
@@ -168,8 +199,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         performHandoff()
     }
 
+    /// True while the combined handoff can still append its departure result
+    /// to the last report, so no other command may replace that report.
+    private var handoffInProgress: Bool {
+        engine?.phase.isHandoffInProgress ?? false
+    }
+
     @objc private func setDisplayInput(_ sender: NSMenuItem) {
-        guard !busy, let config = config, configError == nil,
+        guard !busy, !handoffInProgress, let config = config, configError == nil,
               let rawRole = sender.representedObject as? String,
               let role = DisplayRole(rawValue: rawRole),
               let source = HandoffInput(rawValue: sender.tag) else { return }
@@ -193,12 +230,23 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func refreshNotificationStatus(requestIfNeeded: Bool = false) {
         UNUserNotificationCenter.current().getNotificationSettings { settings in
             DispatchQueue.main.async {
-                self.notificationStatus = settings.authorizationStatus
+                let deliverable: Bool
                 switch settings.authorizationStatus {
                 case .authorized, .provisional, .ephemeral:
-                    self.notificationsAuthorized = true
+                    deliverable = true
                 default:
-                    self.notificationsAuthorized = false
+                    deliverable = false
+                }
+                // Alerts emitted while authorization was unavailable were
+                // never delivered; let the next successful scan repeat them
+                // for devices still missing on the Mac.
+                if deliverable && !self.notificationsDeliverable {
+                    self.updateEngine { $0.rearmMissingAlerts() }
+                }
+                self.notificationsDeliverable = deliverable
+                self.notificationStatus = settings.authorizationStatus
+                if let item = self.notificationsItem {
+                    self.configureNotificationsItem(item)
                 }
                 if requestIfNeeded && settings.authorizationStatus == .notDetermined {
                     UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in
@@ -239,7 +287,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func post(title: String, body: String) {
-        guard notificationsAuthorized else { return }
+        // Submit every alert: the cached authorization may be stale after a
+        // System Settings change, and the notification center decides delivery.
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body
@@ -280,7 +329,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: - Config folder
 
     @objc private func reloadConfiguration() {
-        guard !busy else { return }
+        guard !busy, !handoffInProgress else { return }
         loadConfig()
         refreshUI()
     }
@@ -298,6 +347,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: - Menu
 
     func menuNeedsUpdate(_ menu: NSMenu) {
+        // Pick up authorization granted in System Settings while running.
+        refreshNotificationStatus()
         rebuildMenu()
     }
 
@@ -367,7 +418,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     inputItem.target = self
                     inputItem.tag = source.rawValue
                     inputItem.representedObject = role.rawValue
-                    inputItem.isEnabled = !busy
+                    inputItem.isEnabled = !busy && !handoffInProgress
                     inputsMenu.addItem(inputItem)
                 }
                 displayItem.submenu = inputsMenu
@@ -383,25 +434,30 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu.addItem(.separator())
 
-        if let engine = engine {
+        if let config = config, configError == nil {
             for role in PeripheralRole.allCases {
                 let title: String
-                let name = engine.lastNames[role]
-                let isPresent = engine.presence[role] == true
-                if isPresent {
-                    title = "\(AppText.roleTitle(role)): \(name ?? "present")"
-                } else if let name = name {
-                    title = "\(AppText.roleTitle(role)): \(name) (missing)"
-                } else if engine.scanError != nil {
-                    title = "\(AppText.roleTitle(role)): not seen (scan failed)"
+                if let issue = config.peripherals.roleIssues[role] {
+                    title = "\(AppText.roleTitle(role)): \(issue)"
+                } else if let engine = engine {
+                    let name = engine.lastNames[role]
+                    if engine.presence[role] == true {
+                        title = "\(AppText.roleTitle(role)): \(name ?? "present")"
+                    } else if let name = name {
+                        title = "\(AppText.roleTitle(role)): \(name) (missing)"
+                    } else if engine.scanError != nil {
+                        title = "\(AppText.roleTitle(role)): not seen (scan failed)"
+                    } else {
+                        title = "\(AppText.roleTitle(role)): missing"
+                    }
                 } else {
-                    title = "\(AppText.roleTitle(role)): missing"
+                    title = "\(AppText.roleTitle(role)): starting"
                 }
                 let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
                 item.isEnabled = false
                 menu.addItem(item)
             }
-            if let scanError = engine.scanError {
+            if let scanError = engine?.scanError {
                 let item = NSMenuItem(title: "Scan error: \(scanError)", action: nil, keyEquivalent: "")
                 item.isEnabled = false
                 menu.addItem(item)
@@ -441,34 +497,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(item)
         }
 
-        switch notificationStatus {
-        case .authorized, .provisional, .ephemeral:
-            let item = NSMenuItem(title: "Notifications: On", action: nil, keyEquivalent: "")
-            item.isEnabled = false
-            menu.addItem(item)
-        case .denied:
-            let item = NSMenuItem(title: "Notifications: Off (grant in System Settings)", action: nil, keyEquivalent: "")
-            item.isEnabled = false
-            menu.addItem(item)
-        case .notDetermined:
-            let item = NSMenuItem(
-                title: "Enable Notifications…",
-                action: #selector(enableNotifications),
-                keyEquivalent: "")
-            item.target = self
-            menu.addItem(item)
-        @unknown default:
-            let item = NSMenuItem(title: "Notifications: Unknown", action: nil, keyEquivalent: "")
-            item.isEnabled = false
-            menu.addItem(item)
-        }
+        let notificationItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+        configureNotificationsItem(notificationItem)
+        notificationsItem = notificationItem
+        menu.addItem(notificationItem)
 
         let reload = NSMenuItem(
             title: "Reload Configuration",
             action: #selector(reloadConfiguration),
             keyEquivalent: "")
         reload.target = self
-        reload.isEnabled = !busy
+        reload.isEnabled = !busy && !handoffInProgress
         menu.addItem(reload)
 
         let folder = NSMenuItem(
@@ -486,6 +525,24 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
+    }
+
+    private func configureNotificationsItem(_ item: NSMenuItem) {
+        item.target = nil
+        item.action = nil
+        item.isEnabled = notificationStatus == .notDetermined
+        switch notificationStatus {
+        case .authorized, .provisional, .ephemeral:
+            item.title = "Notifications: On"
+        case .denied:
+            item.title = "Notifications: Off (grant in System Settings)"
+        case .notDetermined:
+            item.title = "Enable Notifications…"
+            item.target = self
+            item.action = #selector(enableNotifications)
+        @unknown default:
+            item.title = "Notifications: Unknown"
+        }
     }
 
     private func statusLine() -> String {

@@ -5,8 +5,17 @@ import Foundation
 /// nil when the app should start as the menu bar GUI. Nothing here touches
 /// AppKit, so diagnostics and tests never initialize the application.
 enum Headless {
+    /// Hidden child modes of the bounded DDC helper. DDCChild validates the
+    /// argument count and input value and prints its own result.
+    private static let ddcChildCommands: Set<String> = [
+        "--ddc-displays", "--ddc-read", "--ddc-set",
+    ]
+
     static func run(_ arguments: [String]) -> Int32? {
         guard let command = arguments.first else { return nil }
+        if ddcChildCommands.contains(command) {
+            return DDCChild.run(arguments)
+        }
         switch command {
         case "--help", "-h":
             printUsage()
@@ -27,12 +36,20 @@ enum Headless {
             guard arguments.count == 1 else { return usageError("--mouse-switch-windows takes no arguments") }
             return runMouseSwitch()
         default:
-            // Finder may pass single-dash arguments such as -psn_0_123; only
-            // unknown double-dash options are treated as CLI misuse.
-            if command.hasPrefix("--") {
-                return usageError("Unknown option \(command)")
-            }
-            return nil
+            // Only Finder's single -psn_<pid>_<id> launch argument means the
+            // GUI. Anything else is a mistyped headless flag, so report it
+            // instead of quietly starting AppKit.
+            if arguments.count == 1, isFinderLaunchArgument(command) { return nil }
+            return usageError("Unknown argument \(command)")
+        }
+    }
+
+    /// Finder's Process Serial Number metadata, for example -psn_0_123456.
+    static func isFinderLaunchArgument(_ argument: String) -> Bool {
+        guard argument.hasPrefix("-psn_") else { return false }
+        let parts = argument.dropFirst(5).split(separator: "_", omittingEmptySubsequences: false)
+        return parts.count == 2 && parts.allSatisfy { part in
+            !part.isEmpty && part.allSatisfy { $0.isASCII && $0.isNumber }
         }
     }
 
@@ -45,10 +62,6 @@ enum Headless {
                DeskHandoff --run-tests     synthetic test suites (no hardware writes)
                DeskHandoff --help          this text
                DeskHandoff --version       version
-
-        internal (used by the app's bounded mouse child):
-               DeskHandoff --mouse-info
-               DeskHandoff --mouse-switch-windows
         """)
     }
 
@@ -122,14 +135,37 @@ enum Headless {
         }
     }
 
+    /// Live hardware seams for `--diag`; tests inject inert closures.
+    struct DiagnosticSources {
+        var displays: () throws -> [Display]
+        var readInput: (String) throws -> UInt16
+        var peripherals: ([PeripheralRole: PeripheralID]) throws -> [PeripheralRole: String]
+        var mouseInfo: () throws -> HostInfo
+
+        static func live() -> DiagnosticSources {
+            let ddc = DDCService(
+                executable: MouseService.defaultExecutable,
+                runner: LiveProcessRunner())
+            return DiagnosticSources(
+                displays: { try ddc.displays() },
+                readInput: { try ddc.readInput(serial: $0) },
+                peripherals: { try Peripherals.snapshot(expected: $0) },
+                mouseInfo: { try MouseService().info() })
+        }
+    }
+
     /// Read-only: display inventory and current VCP 0x60 values, the peripheral
     /// snapshot, and the mouse host channel. No DDC writes, no HID host change,
-    /// no capture session.
-    private static func runDiagnostics() -> Int32 {
+    /// no capture session. A missing or malformed config, or any unusable
+    /// peripheral role, makes the exit nonzero; inventory still runs.
+    static func runDiagnostics(
+        configURL: URL = ConfigLoader.defaultURL,
+        sources: DiagnosticSources = .live()
+    ) -> Int32 {
         print("Desk Handoff diagnostic (read-only; no writes are sent)")
-        let configURL = ConfigLoader.defaultURL
         print("config: \(configURL.path)")
 
+        var failed = false
         let config: Config?
         do {
             let loaded = try ConfigLoader.load(from: configURL)
@@ -137,13 +173,13 @@ enum Headless {
             print("config: loaded")
         } catch {
             config = nil
+            failed = true
             print("config: \(AppText.describe(error))")
         }
 
-        var failed = false
         var displays: [Display] = []
         do {
-            displays = try DDC.displays()
+            displays = try sources.displays()
             print("displays: \(displays.count) found")
             for (index, display) in displays.enumerated() {
                 print("  [\(index)] name=\(display.name) serial=\(display.serial)")
@@ -154,6 +190,12 @@ enum Headless {
         }
 
         if let config = config {
+            for role in PeripheralRole.allCases {
+                guard let issue = config.peripherals.roleIssues[role] else { continue }
+                failed = true
+                print("peripheral \(role.rawValue): \(issue)")
+            }
+
             for role in DisplayRole.allCases {
                 guard let display = config.display(role) else { continue }
                 let matches = displays.filter { $0.serial == display.serial }
@@ -168,7 +210,7 @@ enum Headless {
                     continue
                 }
                 do {
-                    let raw = try DDC.readInput(serial: display.serial)
+                    let raw = try sources.readInput(display.serial)
                     let current = DDC.currentInput(raw)
                     let label = HandoffInput(rawValue: Int(current))?.title ?? "unknown"
                     print("\(role.rawValue): \(matches[0].name) [\(display.serial)] raw=\(raw) current=\(current) (\(label))")
@@ -180,24 +222,29 @@ enum Headless {
         }
 
         if let config = config {
-            do {
-                let names = try Peripherals.snapshot(expected: config.peripherals.byRole)
-                print("peripherals:")
-                for role in PeripheralRole.allCases {
-                    if let name = names[role] {
-                        print("  \(role.rawValue): present (\(name))")
-                    } else {
-                        print("  \(role.rawValue): absent")
+            let expected = config.peripherals.byRole
+            if expected.isEmpty {
+                print("peripherals: no usable roles configured")
+            } else {
+                do {
+                    let names = try sources.peripherals(expected)
+                    print("peripherals:")
+                    for role in PeripheralRole.allCases where expected[role] != nil {
+                        if let name = names[role] {
+                            print("  \(role.rawValue): present (\(name))")
+                        } else {
+                            print("  \(role.rawValue): absent")
+                        }
                     }
+                } catch {
+                    failed = true
+                    print("peripherals: scan failed — \(AppText.describe(error))")
                 }
-            } catch {
-                failed = true
-                print("peripherals: scan failed — \(AppText.describe(error))")
             }
         }
 
         do {
-            let info = try MouseService().info()
+            let info = try sources.mouseInfo()
             print("mouse: hosts=\(info.hosts) current=\(info.currentOneBased) (one-based)")
         } catch {
             failed = true

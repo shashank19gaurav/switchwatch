@@ -418,6 +418,18 @@ private func testSwitchToWindows(_ t: inout TestReporter) {
          "an already-on-Windows state writes nothing")
     t.ok(alreadySession.closed, "already-on-Windows closes the session")
 
+    let thirdChannel = FakeBackend()
+    thirdChannel.candidateList = [fakeCandidate(0)]
+    let thirdChannelSession = FakeSession(info: HostInfo(hosts: 3, currentZeroBased: 2))
+    thirdChannel.sessions[0] = thirdChannelSession
+    t.expectFailure("a mouse on channel 3 is refused immediately before the write",
+                    contains: "must be on channel 2") {
+        try MouseHandoff.switchToWindows(backend: thirdChannel)
+    }
+    t.ok(thirdChannelSession.setHostCalls.isEmpty,
+         "channel 3 sends zero setCurrentHost frames")
+    t.ok(thirdChannelSession.closed, "channel 3 closes the session")
+
     let noInfo = FakeBackend()
     noInfo.candidateList = [fakeCandidate(0)]
     let noInfoSession = FakeSession(info: nil)

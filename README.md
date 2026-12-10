@@ -31,9 +31,12 @@ Output is exactly one bundle: `build/Desk Handoff.app`, built for an explicit
 `arm64-apple-macos13.0` target (override with `TARGET=` if needed). The build
 prints `vtool -show-build` and fails unless the Mach-O minimum is macOS 13.0,
 then ad-hoc signs and strictly verifies the bundle. The m1ddc MIT license for
-the adapted DDC code ships in `Contents/Resources/Licenses/m1ddc.txt`. The mouse
-helper is not a second bundle: the app launches its own signed executable as a
-bounded child (`MouseHandoff.maximumRuntimeSeconds`).
+the adapted DDC code ships in `Contents/Resources/Licenses/m1ddc.txt`, and
+`config.sample.json` ships in `Contents/Resources/` so the test run does not
+depend on the checkout. The mouse and DDC helpers are not second bundles: the
+app launches its own signed executable as bounded children
+(`MouseHandoff.maximumRuntimeSeconds` for the mouse; the DDC service bounds every
+display command).
 
 Because an ad-hoc signature changes identity when the code changes, TCC grants
 can be lost on rebuilds. For a stable local identity:
@@ -50,16 +53,23 @@ Swift 5 language mode.
 ./Tests/run-tests.sh
 ```
 
-This builds the bundle and runs `--run-tests` headlessly. The suites are
-synthetic: DDC frames/replies and the set sequence, device classification,
-mouse protocol, app config/state/workflow. They send no DDC writes, HID host
-changes or GUI events. The app suite includes:
+This builds the bundle and runs `--run-tests` headlessly. The sample config is
+read from the bundle's `Contents/Resources/config.sample.json`, so the run does
+not need the checkout (standalone `swiftc` test builds fall back to the checkout
+or `DESK_HANDOFF_ROOT`). The suites are synthetic: DDC frames/replies and the
+set sequence, device classification, mouse protocol, app config/state/workflow.
+They send no DDC writes, HID host changes or GUI events. The app suite includes:
 
-- config defaults and validation, including role-specific Windows inputs and
-  the fixed MX Master 3 identity required by the combined command;
+- config defaults and validation, including role-specific Windows inputs,
+  rejection of padded display serials that would alias another role, and
+  peripheral roles that fail individually without disabling the displays or the
+  fixed MX Master 3 identity required by the combined command;
 - handoff order and failure behavior (Monitor 2 then Monitor 1, mouse last,
   one `DDC.setInput` per target, no extra readback, no retry or rollback, zero
-  writes when preflight fails);
+  writes when preflight fails, and zero writes for a mouse not on channel 2);
+- headless argument handling: unknown options and non-Finder launch metadata
+  exit instead of starting the GUI, and `--diag` exit codes are exercised with
+  fake inventory (missing or malformed config, unusable role, and success);
 - alert transitions, failed scans vs empty scans, stable reconnect debounce,
   departure/away/resume, and the fast KVM leave-and-return case where the
   keyboard returns during the switch and a still-missing webcam alerts once
@@ -73,6 +83,9 @@ TCC. Those are owner-gated below.
 ```bash
 mkdir -p "$HOME/Library/Application Support/Desk Handoff"
 cp -n config.sample.json "$HOME/Library/Application Support/Desk Handoff/config.json"
+# or, from a built bundle:
+# cp -n "build/Desk Handoff.app/Contents/Resources/config.sample.json" \
+#   "$HOME/Library/Application Support/Desk Handoff/config.json"
 ```
 
 `cp -n` never overwrites an existing verified config. Edit that file: replace
@@ -88,8 +101,11 @@ notification permission from the app; nothing is granted automatically.
 
 The config path is fixed: `~/Library/Application Support/Desk Handoff/config.json`.
 Use **Reload Configuration** after editing. If the file is missing or invalid,
-the menu shows the error and disables affected commands; the sample itself is
-intentionally incomplete and fails validation until edited.
+the menu shows the error and disables affected commands. A peripheral role that
+is missing, malformed or has placeholder VID/PIDs is reported per role and is
+left out of monitoring; it does not disable the displays or the other roles. The
+sample loads with keyboard/webcam role issues and an unset Monitor 1 Windows
+port until edited.
 
 ## Configuration reference
 
@@ -120,16 +136,20 @@ intentionally incomplete and fails validation until edited.
 ```
 
 - Input values are VCP `0x60` values: USB-C 27, HDMI 1 17, HDMI 2 18.
-- Each display serial must be the exact EDID alphanumeric serial and unique.
+- Each display serial must be the exact EDID alphanumeric serial and unique. A
+  serial with leading or trailing whitespace is rejected, because the DDC layer
+  trims it and two roles could otherwise target the same physical display.
 - `monitor1.windowsInput` may be unset, 17 or 18. `monitor2.windowsInput` may be
   unset or 27. An unset Windows input disables only the combined command;
   per-display menus and monitoring stay available.
 - The combined command also requires the configured mouse to be the fixed HID++
   target `046D:B023` (MX Master 3 over Bluetooth). With another mouse, the
   combined command is disabled; per-display controls and monitoring remain.
-- Peripherals are tracked by VID/PID plus role. The sample uses `0` placeholders
-  for the keyboard and webcam (and a placeholder serial and no Monitor 1 Windows
-  port); replace them before use. The sample has no real serials.
+- Peripherals are tracked by VID/PID plus role. A role that is missing,
+  malformed or outside the USB VID/PID range is ignored and reported on its own
+  (menu and `--diag`); the other roles and per-display controls keep working.
+  The sample uses `0` placeholders for the keyboard and webcam; replace them
+  before use. The sample has no real serials.
 
 ## Switching behavior
 
@@ -138,13 +158,16 @@ intentionally incomplete and fails validation until edited.
 1. Both configured display serials must each match exactly one enumerated
    display; missing or ambiguous matches stop the batch.
 2. A read-only mouse check must report the MX Master 3 on Easy-Switch channel 2
-   (Mac) with channel 1 (Windows) available. The actual host change revalidates
-   this inside the bounded child.
+   (Mac) with channel 1 (Windows) available. The bounded child re-reads
+   `getHostInfo` immediately before its single host change and requires channel
+   2 again; a mouse on channel 1 or 3 sends zero writes.
 3. Monitor 2 is written and verified first, then Monitor 1, then the mouse host
    change is sent once, last.
 
 `DDC.setInput` owns the fresh unique serial match, the initial Get, at most one
-Set and the bounded readback. The app never issues a second readback or a retry.
+Set and the bounded readback. Display commands run in the same signed executable
+as a bounded child; a timed-out Set is reported as unverified and is never
+retried automatically. The app never issues a second readback or a retry.
 An already-correct input is skipped inside DDC. A failed or unverifiable display
 stops the batch and the report lists the successful and failed steps; DDC
 verification failures are shown as unverified. There is no automatic rollback.
@@ -221,10 +244,15 @@ The adapted DDC code is based on m1ddc (MIT); its license is bundled at
 
 `--diag` is public and read-only: it loads the config, enumerates DDC displays
 and serials, reads current VCP `0x60` inputs, lists the configured peripherals,
-and reads the mouse host channel through the bounded child. It writes nothing
-and does not start the GUI. `--mouse-info` and `--mouse-switch-windows` are
-internal child modes used by the app. Headless modes are dispatched before
-AppKit initializes.
+and reads the mouse host channel. Display commands and the mouse read run
+through their bounded children. It writes nothing and does not start the GUI.
+It exits nonzero for a missing or malformed config or for any unusable
+peripheral role, while still finishing the inventory. `--mouse-info`,
+`--mouse-switch-windows` and `--ddc-displays`/`--ddc-read`/`--ddc-set` are hidden
+child modes used by the app and are not part of `--help`. Any other argument
+exits with a usage error instead of accidentally starting the GUI (`-psn_`
+Finder metadata is ignored). Headless modes are dispatched before AppKit
+initializes.
 
 ## Approval-gated verification
 

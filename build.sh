@@ -16,6 +16,7 @@ TARGET="${TARGET:-arm64-apple-macos13.0}"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/Licenses"
 cp Licenses/m1ddc.txt "$APP/Contents/Resources/Licenses/m1ddc.txt"
+cp config.sample.json "$APP/Contents/Resources/config.sample.json"
 
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
