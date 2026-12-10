@@ -3,10 +3,6 @@
 // traps on this desk: the keyboard's extra mouse collection, the mouse's
 // keyboard usage, and the webcam's USB Video interface.
 
-#if canImport(DeskHandoff)
-@testable import DeskHandoff
-#endif
-
 import Foundation
 
 struct TestReporter {

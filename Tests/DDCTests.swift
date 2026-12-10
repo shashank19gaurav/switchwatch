@@ -3,10 +3,6 @@
 //
 // Returns the number of failed checks (0 means all passed).
 
-#if canImport(DeskHandoff)
-@testable import DeskHandoff
-#endif
-
 import Foundation
 
 func runDDCTests() throws -> Int {

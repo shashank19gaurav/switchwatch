@@ -1,0 +1,23 @@
+{
+  "displays": [
+    {
+      "role": "monitor1",
+      "name": "Monitor 1",
+      "serial": "MONITOR1_EDID_SERIAL_PLACEHOLDER",
+      "macInput": 27,
+      "windowsInput": null
+    },
+    {
+      "role": "monitor2",
+      "name": "Monitor 2",
+      "serial": "MONITOR2_EDID_SERIAL_PLACEHOLDER",
+      "macInput": 17,
+      "windowsInput": 27
+    }
+  ],
+  "peripherals": {
+    "keyboard": { "vendorID": 0, "productID": 0 },
+    "mouse": { "vendorID": 1133, "productID": 45091 },
+    "webcam": { "vendorID": 0, "productID": 0 }
+  }
+}

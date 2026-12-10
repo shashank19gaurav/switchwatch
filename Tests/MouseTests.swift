@@ -2,10 +2,6 @@
 // Hardware-free checks for the ported HID++ mouse handoff. No test opens a
 // device or sends a switch: every case runs against the scripted fake backend.
 
-#if canImport(DeskHandoff)
-@testable import DeskHandoff
-#endif
-
 import Foundation
 import IOKit.hid
 
