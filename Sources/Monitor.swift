@@ -331,7 +331,7 @@ struct MonitorEngine {
     ) -> [MonitorEffect] {
         let sampledAt = startedAt ?? date
         now = date
-        scanError = nil
+        if scope != .displays { scanError = nil }
         hasSample = true
 
         var fresh: [String: DeskDevice] = [:]

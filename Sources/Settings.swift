@@ -13,7 +13,7 @@ import Foundation
 /// which keeps it disabled in the menu until edited. Changes are pushed
 /// back through the save handler.
 final class SettingsWindowController: NSObject {
-    typealias SaveHandler = ([SwitchProfile]) -> Void
+    typealias SaveHandler = ([SwitchProfile]) -> Bool
 
     private static var shared: SettingsWindowController?
 
@@ -26,7 +26,7 @@ final class SettingsWindowController: NSObject {
     private var expectedStack: NSStackView!
     private var expectedCheckboxes: [NSButton] = []
 
-    private var editingProfileID: UUID?
+    private var editingProfileID = UUID()
     private var controls: [DeviceControl] = []
     /// Every device that can be named an expected departure: detected
     /// inventory unioned with control devices and any IDs the saved
@@ -225,7 +225,7 @@ final class SettingsWindowController: NSObject {
     }
 
     private func loadBlank() {
-        editingProfileID = nil
+        editingProfileID = UUID()
         nameField.stringValue = ""
         stepsForEditing = []
         expectedForEditing = []
@@ -319,46 +319,39 @@ final class SettingsWindowController: NSObject {
 
     @objc private func newProfile(_ sender: NSButton) {
         commitCurrent()
-        editingProfileID = UUID()
-        nameField.stringValue = ""
-        stepsForEditing = []
-        expectedForEditing = []
-        stepsTable.reloadData()
-        rebuildExpectedCheckboxes()
+        loadBlank()
     }
 
     @objc private func deleteProfile(_ sender: NSButton) {
-        guard let id = editingProfileID else { return }
-        profiles.removeAll { $0.id == id }
+        let retained = profiles.filter { $0.id != editingProfileID }
+        guard retained.count != profiles.count, onSave?(retained) == true else { return }
+        profiles = retained
         reloadProfilePicker(selectingFirst: true)
-        persist()
     }
 
     @objc private func save(_ sender: NSButton) {
-        commitCurrent()
-        persist()
+        guard commitCurrent(), onSave?(profiles) == true else { return }
         window?.close()
     }
 
-    /// Folds the editor into `profiles`. Expected departures are exactly
-    /// the checked picks (which may name uncontrolled devices).
-    private func commitCurrent() {
-        let name = nameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let id = editingProfileID, !name.isEmpty else { return }
-        let profile = SwitchProfile(
-            id: id,
-            system: name,
-            steps: stepsForEditing,
-            expectedDepartures: expectedForEditing)
+    @discardableResult
+    private func commitCurrent() -> Bool {
+        Self.storeDraft(id: editingProfileID, name: nameField.stringValue, steps: stepsForEditing,
+                        expectedDepartures: expectedForEditing, in: &profiles)
+    }
+
+    @discardableResult
+    static func storeDraft(id: UUID, name: String, steps: [SwitchStep], expectedDepartures: [String],
+                           in profiles: inout [SwitchProfile]) -> Bool {
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return false }
+        let profile = SwitchProfile(id: id, system: name, steps: steps, expectedDepartures: expectedDepartures)
         if let index = profiles.firstIndex(where: { $0.id == id }) {
             profiles[index] = profile
         } else {
             profiles.append(profile)
         }
-    }
-
-    private func persist() {
-        onSave?(profiles)
+        return true
     }
 }
 

@@ -108,15 +108,20 @@ struct Config: Codable {
         var changed = false
         for (role, fingerprint) in peripherals.byRole {
             let placeholder = "pending:\(role.rawValue)"
-            let replacesStep = profiles.contains { $0.steps.contains { $0.deviceID == placeholder } }
-            guard alertPreferences[placeholder] != nil || replacesStep
+            let pending = profiles.flatMap(\.steps).filter { $0.deviceID == placeholder }
+            guard alertPreferences[placeholder] != nil || !pending.isEmpty
                     || profiles.contains(where: { $0.expectedDepartures.contains(placeholder) }),
                   let id = DeviceHardware.uniqueDeviceID(vendorID: fingerprint.vendorID,
                                                          productID: fingerprint.productID, in: connected),
                   !id.hasSuffix("-unknown"), !id.hasPrefix("bluetooth:model-") else { continue }
-            if replacesStep {
+            if !pending.isEmpty {
                 let channels = controls.filter { $0.device.id == id && $0.kind == .logitechChannel }
-                guard role == .mouse, channels.count == 1, DeviceIdentifier.isWritableHIDID(id) else { continue }
+                guard role == .mouse, channels.count == 1, DeviceIdentifier.isWritableHIDID(id),
+                      pending.allSatisfy({ $0.kind == .logitechChannel }),
+                      !profiles.contains(where: { profile in
+                          profile.steps.contains { $0.deviceID == placeholder }
+                              && profile.steps.contains { $0.deviceID == id && $0.kind == .logitechChannel }
+                      }) else { continue }
             }
             for index in profiles.indices {
                 profiles[index].steps = profiles[index].steps.map { step in
@@ -229,6 +234,7 @@ enum ConfigLoader {
 
     /// Atomically writes the config.
     static func save(_ config: Config, to url: URL = defaultURL) throws {
+        try validate(config)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(config)

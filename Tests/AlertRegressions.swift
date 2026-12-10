@@ -50,6 +50,11 @@ func testAlertRegressions(_ t: AppTestRunner) {
                              scope: .peripherals, at: base.addingTimeInterval(8))
     t.ok(scoped.presentIDs.contains(display.id), "peripheral scans preserve a known display")
     t.ok(!scoped.confirmedMissing.contains(display.id), "no display sample means no display absence")
+    _ = scoped.scanFailed("peripheral scan failed", at: base.addingTimeInterval(9))
+    _ = scoped.scanSucceeded([display], alerts: scopedAlerts, scope: .displays, at: base.addingTimeInterval(10))
+    t.equal(scoped.scanError, "peripheral scan failed", "display success cannot clear a peripheral failure")
+    _ = scoped.scanSucceeded(all, alerts: scopedAlerts, scope: .peripherals, at: base.addingTimeInterval(11))
+    t.equal(scoped.scanError, nil, "peripheral success clears its own failure")
 
     // A mouse absence observed before the command must never confirm
     // departure; the command always awaits, times out and rearms.

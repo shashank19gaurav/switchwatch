@@ -581,7 +581,7 @@ private func testHeadlessArguments(_ t: AppTestRunner) {
     t.ok(Headless.run(["--diag", "extra"]) == 2, "--diag rejects extra arguments")
 }
 
-private func testPendingBindings(_ t: AppTestRunner) {
+private func testPendingBindings(_ t: AppTestRunner) throws {
     let mouse = DeskDevice(id: "bluetooth:112233445566", name: "Mouse", category: .pointer,
                            vendorID: 13, productID: 14)
     let otherMouse = DeskDevice(id: "bluetooth:aabbccddeeff", name: "Mouse", category: .pointer,
@@ -597,6 +597,25 @@ private func testPendingBindings(_ t: AppTestRunner) {
         alertPreferences: ["pending:mouse": true, "pending:webcam": true],
         legacyPeripherals: PeripheralsConfig(mouse: PeripheralID(vendorID: 13, productID: 14),
                                              webcam: PeripheralID(vendorID: 17, productID: 18)))
+    var collision = config
+    collision.profiles[0].steps.append(SwitchStep(deviceID: mouse.id, kind: .logitechChannel, value: 2))
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("desk-handoff-\(UUID()).json")
+    defer { try? FileManager.default.removeItem(at: url) }
+    t.ok(!collision.bindPendingDevices(in: [mouse], controls: [channel]), "binding cannot duplicate a target")
+    try ConfigLoader.save(collision, to: url)
+    t.equal(try ConfigLoader.load(from: url).profiles, collision.profiles, "the unresolved profile remains loadable")
+    let original = try Data(contentsOf: url)
+    collision.profiles[0].steps.append(collision.profiles[0].steps[0])
+    do {
+        try ConfigLoader.save(collision, to: url)
+        t.ok(false, "invalid config was saved")
+    } catch ConfigIssue.duplicateStepTarget {
+        t.equal(try Data(contentsOf: url), original, "invalid save preserves the previous file")
+    }
+    var wrongKind = config
+    wrongKind.profiles[0].steps[1] = SwitchStep(deviceID: "pending:mouse", kind: .displayInput, value: 1)
+    t.ok(!wrongKind.bindPendingDevices(in: [mouse], controls: [channel]), "mouse binding refuses the wrong step kind")
+
     t.ok(!config.bindPendingDevices(in: [], controls: []), "absent devices stay unresolved")
     t.ok(!config.bindPendingDevices(in: [mouse, otherMouse], controls: [channel]),
          "two lookalikes cannot bind a staged target")
@@ -608,6 +627,20 @@ private func testPendingBindings(_ t: AppTestRunner) {
     t.ok(!config.bindPendingDevices(in: [mouse, webcam], controls: [channel]), "binding runs only once")
 }
 
+private func testFirstProfile(_ t: AppTestRunner) throws {
+    var config = Config()
+    let step = SwitchStep(deviceID: "display:DEMO001", kind: .displayInput, value: 17)
+    t.ok(SettingsWindowController.storeDraft(id: UUID(), name: "First profile", steps: [step],
+                                             expectedDepartures: [], in: &config.profiles),
+         "the blank editor can store its first named profile")
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("desk-handoff-\(UUID()).json")
+    defer { try? FileManager.default.removeItem(at: url) }
+    try ConfigLoader.save(config, to: url)
+    let saved = try ConfigLoader.load(from: url)
+    t.equal(saved.profiles.count, 1, "the first profile is saved once")
+    t.equal(saved.profiles.first?.steps, [step], "the first profile keeps its selected step")
+}
+
 // MARK: - Suite entry point
 
 /// Returns 0 on success, or the number of failed checks. The headless test
@@ -615,7 +648,8 @@ private func testPendingBindings(_ t: AppTestRunner) {
 func runAppTests() throws -> Int {
     let t = AppTestRunner("App")
     try testConfig(t)
-    testPendingBindings(t)
+    try testPendingBindings(t)
+    try testFirstProfile(t)
     testExecutor(t)
     testReporting(t)
     testMonitor(t)

@@ -423,22 +423,24 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
         SettingsWindowController.show(
             profiles: profiles, controls: controls, devices: devices
         ) { [weak self] saved in
-            self?.saveProfiles(saved)
+            self?.saveProfiles(saved) ?? false
         }
     }
 
-    private func saveProfiles(_ profiles: [SwitchProfile]) {
-        guard var current = config else { return }
+    private func saveProfiles(_ profiles: [SwitchProfile]) -> Bool {
+        guard var current = config else { return false }
         current.profiles = profiles
+        defer { refreshUI() }
         do {
-            try ConfigLoader.validate(current)
             try ConfigLoader.save(current)
             config = current
             configError = nil
+            return true
         } catch {
             configError = AppText.describe(error)
+            NSAlert(error: error).runModal()
+            return false
         }
-        refreshUI()
     }
 
     @objc private func toggleAlert(_ sender: NSMenuItem) {
@@ -448,7 +450,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
         let enabled = !(current.alertPreferences[deviceID] ?? device.category.defaultNotify)
         current.alertPreferences[deviceID] = enabled
         do {
-            try ConfigLoader.validate(current)
             try ConfigLoader.save(current)
             config = current
             // Re-resolve every known device's switch at once.
