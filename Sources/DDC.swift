@@ -63,7 +63,7 @@ public enum DDCError: LocalizedError {
     case communication(IOReturn, String)
     case invalidReply(String)
     case unsupportedVCP(UInt8)
-    case verificationFailed(serial: String, expected: UInt8, last: UInt16?)
+    case verificationFailed(serial: String, expected: UInt16, last: UInt16?)
     case lockFailed(String)
 
     public var errorDescription: String? {
@@ -261,7 +261,7 @@ public enum DDC {
                 }
             }
         }
-        throw DDCError.verificationFailed(serial: serial, expected: input, last: last)
+        throw DDCError.verificationFailed(serial: serial, expected: UInt16(input), last: last)
     }
 
     private static func makeVolumeExchange(for serial: String) -> DDCVolumeExchange {
@@ -308,8 +308,7 @@ public enum DDC {
                 }
             }
         }
-        throw DDCError.verificationFailed(
-            serial: serial, expected: UInt8(clamping: value), last: last)
+        throw DDCError.verificationFailed(serial: serial, expected: value, last: last)
     }
 
     // MARK: - Display matching

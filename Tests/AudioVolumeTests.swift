@@ -189,26 +189,12 @@ private func testRouting(_ t: inout TestReporter) {
         .unavailable(reason: "Multiple displays match this audio output"),
         "exact audioUID conflict is unavailable, no vendor/product fallback")
 
-    // Guarded vendor/product fallback: bytes 0..1 BE vendor, 2..3 LE product.
-    // UID 10AC B014 -> vendor 0x10AC, product 0x14B0.
-    let oneVendor = [display(serial: "SER-A", vendorID: 0x10AC, productID: 0x14B0)]
+    // Unmatched UID is unavailable.
     t.equal(SpeakerResolver.resolveBackend(
-        for: output(2, uid: "10ACB014-UNK", name: "DELL", transport: "HDMI"), displays: oneVendor),
-        .ddc(serial: "SER-A"), "unique vendor/product fallback matches")
-    let twoVendors = [
-        display(serial: "SER-A", audioUID: nil, vendorID: 0x10AC, productID: 0x14B0),
-        display(serial: "SER-B", audioUID: nil, vendorID: 0x10AC, productID: 0x14B0),
-    ]
-    t.equal(SpeakerResolver.resolveBackend(
-        for: output(2, uid: "10ACB014-UNK", name: "DELL", transport: "HDMI"), displays: twoVendors),
-        .unavailable(reason: "Multiple displays match this audio output"),
-        "ambiguous vendor/product fallback is unavailable")
-
-    // Malformed UID cannot fall back.
-    t.equal(SpeakerResolver.resolveBackend(
-        for: output(2, uid: "short", name: "DELL", transport: "HDMI"), displays: oneVendor),
+        for: output(2, uid: "short", name: "DELL", transport: "HDMI"),
+        displays: [display(serial: "SER-A", vendorID: 0x10AC, productID: 0x14B0)]),
         .unavailable(reason: "Display could not be matched for DDC volume"),
-        "short UID cannot use vendor/product fallback")
+        "short UID is unmatched and unavailable")
 
     // Non-HDMI/DP fixed volume is unavailable; builtin/unserialled unusable.
     t.equal(SpeakerResolver.resolveBackend(
@@ -239,11 +225,6 @@ private func testRouting(_ t: inout TestReporter) {
         .unavailable(reason: "Display could not be matched for DDC volume"),
         "contradictory nonempty audioUID fails closed instead of falling back to vendor/product")
 
-    t.equal(SpeakerResolver.parseVendorProduct(fromAudioUID: "10ACB014-XYZ")?.vendorID, 0x10AC,
-            "vendor parsed big-endian from first bytes")
-    t.equal(SpeakerResolver.parseVendorProduct(fromAudioUID: "10ACB014-XYZ")?.productID, 0x14B0,
-            "product parsed little-endian from next bytes")
-    t.ok(SpeakerResolver.parseVendorProduct(fromAudioUID: "nope") == nil, "short UID yields no vendor/product")
 }
 
 private func testLabels(_ t: inout TestReporter) {

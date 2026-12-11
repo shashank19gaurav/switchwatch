@@ -829,6 +829,13 @@ private func testAudioMenu(_ t: AppTestRunner) {
         speakers: [hdmi], active: hdmi, level: nil, error: "Display reports no usable volume range"))
     t.ok(noteItem?.isHidden == false, "note shows the error when level is nil")
     t.equal(noteItem?.title, "Display reports no usable volume range", "note title is the error")
+    // A write/switch error surfaces even when a cached level exists.
+    liveController.audioStateChanged(AudioControlState(
+        speakers: [hdmi], active: hdmi, level: VolumeLevel(percent: 33, isMuted: false),
+        error: "Display DEMO did not confirm the requested value"))
+    t.ok(noteItem?.isHidden == false, "note shows a write error even when a cached level exists")
+    t.equal(noteItem?.title, "Display DEMO did not confirm the requested value",
+            "note title is the write error despite the cached level")
     liveController.audioStateChanged(AudioControlState(
         speakers: [hdmi], active: hdmi, level: VolumeLevel(percent: 33, isMuted: false)))
     t.ok(noteItem?.isHidden == true, "note hides again once a level returns")

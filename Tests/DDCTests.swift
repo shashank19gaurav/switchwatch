@@ -282,11 +282,11 @@ func runDDCTests() throws -> Int {
         _ = try DDC.runSetVolumeSequence(
             serial: "DEMO001", value: 300, exchange: clampedVolume,
             attempts: 1, interval: 0, sleep: { _ in })
-        check(false, "Volume timeout clamps the expected byte")
+        check(false, "Volume timeout throws")
     } catch DDCError.verificationFailed(_, let expected, _) {
-        equal(expected, 255, "Volume timeout clamps the expected byte")
+        equal(expected, 300, "Volume timeout reports the full 16-bit expected value")
     } catch {
-        check(false, "Clamped volume timeout raised \(error)")
+        check(false, "Volume timeout raised \(error)")
     }
 
     var volumeReadCalls = 0

@@ -41,7 +41,6 @@ struct AudioControlState: Equatable {
     var active: SpeakerRow? = nil
     var level: VolumeLevel? = nil
     var mutedRestorePercent: Int? = nil
-    var busy: Bool = false
     var error: String? = nil
 }
 
@@ -68,22 +67,7 @@ enum SpeakerResolver {
                 return .ddc(serial: serial)
             }
         }
-        let writable = displays.filter { !$0.builtin && !trimmed($0.serial).isEmpty && norm($0.audioUID).isEmpty }
-        if let parsed = parseVendorProduct(fromAudioUID: output.uid) {
-            let matches = writable.filter { $0.vendorID == parsed.vendorID && $0.productID == parsed.productID }
-            if matches.count == 1 { return .ddc(serial: trimmed(matches[0].serial)) }
-            if matches.count > 1 { return .unavailable(reason: "Multiple displays match this audio output") }
-        }
         return .unavailable(reason: "Display could not be matched for DDC volume")
-    }
-
-    // First 8 hex chars (dashes stripped): bytes 0..1 BE vendorID, 2..3 LE productID.
-    static func parseVendorProduct(fromAudioUID uid: String) -> (vendorID: Int, productID: Int)? {
-        let hex = uid.replacingOccurrences(of: "-", with: "")
-        guard hex.count >= 8 else { return nil }
-        let first4 = String(hex.prefix(4)), next4 = String(hex.dropFirst(4).prefix(4))
-        guard let vendor = UInt16(first4, radix: 16), let productLE = UInt16(next4, radix: 16) else { return nil }
-        return (Int(vendor), Int(productLE.byteSwapped))
     }
 
     static func buildSpeakers(
@@ -167,16 +151,16 @@ enum CoreAudioSystem {
     static func listOutputs() -> [AudioOutputInfo] {
         let system = AudioObjectID(kAudioObjectSystemObject)
         guard let defaultID = deviceIDProperty(kAudioHardwarePropertyDefaultOutputDevice, system) else { return [] }
-        var addr = address(kAudioHardwarePropertyDevices)
+        var addr = DeviceHardware.audioAddress(kAudioHardwarePropertyDevices)
         var size: UInt32 = 0
         guard AudioObjectGetPropertyDataSize(system, &addr, 0, nil, &size) == noErr, size > 0 else { return [] }
         var ids = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
         guard AudioObjectGetPropertyData(system, &addr, 0, nil, &size, &ids) == noErr else { return [] }
         return ids.compactMap { id in
-            let channels = channelCount(id)
-            guard channels > 0, let uid = stringProperty(id, kAudioDevicePropertyDeviceUID) else { return nil }
+            let channels = DeviceHardware.audioChannels(id, scope: kAudioObjectPropertyScopeOutput)
+            guard channels > 0, let uid = DeviceHardware.audioString(id, selector: kAudioDevicePropertyDeviceUID) else { return nil }
             return AudioOutputInfo(deviceID: id, uid: uid,
-                                   name: stringProperty(id, kAudioObjectPropertyName) ?? uid,
+                                   name: DeviceHardware.audioString(id, selector: kAudioObjectPropertyName) ?? uid,
                                    transport: transportName(id), outputChannels: channels,
                                    hasNativeVolume: hasNativeVolume(id), isDefault: id == defaultID)
         }
@@ -187,7 +171,7 @@ enum CoreAudioSystem {
         let system = AudioObjectID(kAudioObjectSystemObject)
         var id = deviceID
         let size = UInt32(MemoryLayout<AudioDeviceID>.size)
-        var main = address(kAudioHardwarePropertyDefaultOutputDevice)
+        var main = DeviceHardware.audioAddress(kAudioHardwarePropertyDefaultOutputDevice)
         return AudioObjectSetPropertyData(system, &main, 0, nil, size, &id) == noErr
     }
 
@@ -216,17 +200,19 @@ enum CoreAudioSystem {
 
     static func setVolume(_ deviceID: AudioDeviceID, percent: Int) -> VolumeLevel? {
         let target = Float32(min(100, max(0, percent))) / 100
-        if percent > 0 { writeMute(deviceID, 0) }
+        var wroteScalar = false
         if isSettable(deviceID, kAudioDevicePropertyVolumeScalar, element: kAudioObjectPropertyElementMain) {
-            _ = set(deviceID, kAudioDevicePropertyVolumeScalar, element: kAudioObjectPropertyElementMain, target)
+            wroteScalar = set(deviceID, kAudioDevicePropertyVolumeScalar, element: kAudioObjectPropertyElementMain, target)
         } else if isSettable(deviceID, kAudioDevicePropertyVolumeScalar, element: 1),
                   isSettable(deviceID, kAudioDevicePropertyVolumeScalar, element: 2),
                   let left: Float32 = getFloat(deviceID, kAudioDevicePropertyVolumeScalar, element: 1),
                   let right: Float32 = getFloat(deviceID, kAudioDevicePropertyVolumeScalar, element: 2) {
             let scaled = SpeakerResolver.scaledChannelVolumes(current: (left, right), target: target)
-            _ = set(deviceID, kAudioDevicePropertyVolumeScalar, element: 1, scaled.0)
-            _ = set(deviceID, kAudioDevicePropertyVolumeScalar, element: 2, scaled.1)
+            let wroteLeft = set(deviceID, kAudioDevicePropertyVolumeScalar, element: 1, scaled.0)
+            let wroteRight = set(deviceID, kAudioDevicePropertyVolumeScalar, element: 2, scaled.1)
+            wroteScalar = wroteLeft || wroteRight
         }
+        if wroteScalar, percent > 0 { writeMute(deviceID, 0) }
         return readVolume(deviceID)
     }
 
@@ -256,19 +242,14 @@ enum CoreAudioSystem {
                 && isSettable(deviceID, kAudioDevicePropertyVolumeScalar, element: 2))
     }
 
-    private static func address(_ selector: AudioObjectPropertySelector, scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,
-                                element: AudioObjectPropertyElement = kAudioObjectPropertyElementMain) -> AudioObjectPropertyAddress {
-        AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: element)
-    }
-
     private static func isSettable(_ id: AudioObjectID, _ selector: AudioObjectPropertySelector, element: AudioObjectPropertyElement) -> Bool {
-        var addr = address(selector, scope: kAudioObjectPropertyScopeOutput, element: element)
+        var addr = DeviceHardware.audioAddress(selector, scope: kAudioObjectPropertyScopeOutput, element: element)
         var settable: DarwinBoolean = false
         return AudioObjectIsPropertySettable(id, &addr, &settable) == noErr && settable.boolValue
     }
 
     private static func getFloat(_ id: AudioObjectID, _ selector: AudioObjectPropertySelector, element: AudioObjectPropertyElement) -> Float32? {
-        var addr = address(selector, scope: kAudioObjectPropertyScopeOutput, element: element)
+        var addr = DeviceHardware.audioAddress(selector, scope: kAudioObjectPropertyScopeOutput, element: element)
         var value: Float32 = 0
         var size = UInt32(MemoryLayout<Float32>.size)
         return AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &value) == noErr ? value : nil
@@ -276,27 +257,20 @@ enum CoreAudioSystem {
 
     private static func getUInt(_ id: AudioObjectID, _ selector: AudioObjectPropertySelector, scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeOutput,
                                 element: AudioObjectPropertyElement = kAudioObjectPropertyElementMain) -> UInt32? {
-        var addr = address(selector, scope: scope, element: element)
+        var addr = DeviceHardware.audioAddress(selector, scope: scope, element: element)
         var value: UInt32 = 0
         var size = UInt32(MemoryLayout<UInt32>.size)
         return AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &value) == noErr ? value : nil
     }
 
     private static func set<T>(_ id: AudioObjectID, _ selector: AudioObjectPropertySelector, element: AudioObjectPropertyElement, _ value: T) -> Bool {
-        var addr = address(selector, scope: kAudioObjectPropertyScopeOutput, element: element)
+        var addr = DeviceHardware.audioAddress(selector, scope: kAudioObjectPropertyScopeOutput, element: element)
         var data = value
         return withUnsafeBytes(of: &data) {
             AudioObjectSetPropertyData(id, &addr, 0, nil, UInt32(MemoryLayout<T>.size), $0.baseAddress!) == noErr
         }
     }
 
-    private static func stringProperty(_ id: AudioObjectID, _ selector: AudioObjectPropertySelector) -> String? {
-        var addr = address(selector)
-        var value: Unmanaged<CFString>?
-        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
-        guard AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &value) == noErr, let value else { return nil }
-        return value.takeRetainedValue() as String
-    }
 
     private static func deviceIDProperty(_ selector: AudioObjectPropertySelector, _ object: AudioObjectID) -> AudioDeviceID? {
         let value: AudioDeviceID? = getUInt(object, selector, scope: kAudioObjectPropertyScopeGlobal)
@@ -305,7 +279,7 @@ enum CoreAudioSystem {
     }
 
     private static func transportName(_ id: AudioObjectID) -> String? {
-        var addr = address(kAudioDevicePropertyTransportType)
+        var addr = DeviceHardware.audioAddress(kAudioDevicePropertyTransportType)
         var value: UInt32 = 0
         var size = UInt32(MemoryLayout<UInt32>.size)
         guard AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &value) == noErr else { return nil }
@@ -319,17 +293,6 @@ enum CoreAudioSystem {
         return table[value]
     }
 
-    private static func channelCount(_ id: AudioObjectID) -> Int {
-        var addr = address(kAudioDevicePropertyStreamConfiguration, scope: kAudioObjectPropertyScopeOutput)
-        var size: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(id, &addr, 0, nil, &size) == noErr,
-              size >= UInt32(MemoryLayout<AudioBufferList>.size) else { return 0 }
-        let raw = UnsafeMutableRawPointer.allocate(byteCount: Int(size), alignment: MemoryLayout<AudioBufferList>.alignment)
-        defer { raw.deallocate() }
-        guard AudioObjectGetPropertyData(id, &addr, 0, nil, &size, raw) == noErr else { return 0 }
-        let list = UnsafeMutableAudioBufferListPointer(raw.assumingMemoryBound(to: AudioBufferList.self))
-        return list.reduce(0) { $0 + Int($1.mNumberChannels) }
-    }
 }
 
 // All state and pending writes are serialized on `queue`; writes are
@@ -441,13 +404,10 @@ final class AudioVolumeController {
                 guard let live = self.liveDefault(), live.uid == uid, live.deviceID == deviceID else {
                     self.refreshOnQueue(); return
                 }
-                self.state.busy = true
                 if let level = self.setCoreAudioVolume(deviceID, clamped) { self.state.level = level }
-                self.state.busy = false
                 self.emit()
             case .ddc(let serial):
                 self.pendingDDC = (uid, serial, clamped, self.state.level?.ddcMax)
-                self.state.busy = true
                 self.emit()
                 self.scheduleDDCWriteIfNeeded()
             case .unavailable(let reason):
@@ -493,15 +453,14 @@ final class AudioVolumeController {
             case .ddc(let serial):
                 guard let level = self.state.level else { return }
                 let percent: Int
-                if level.percent > 0 {
-                    self.state.mutedRestorePercent = level.percent
+                if !level.isMuted {
+                    self.state.mutedRestorePercent = max(level.percent, 1)
                     percent = 0
                 } else {
                     percent = self.state.mutedRestorePercent ?? 50
                     self.state.mutedRestorePercent = nil
                 }
                 self.pendingDDC = (uid, serial, percent, self.state.level?.ddcMax)
-                self.state.busy = true
                 self.emit()
                 self.scheduleDDCWriteIfNeeded()
             case .unavailable(let reason):
@@ -551,7 +510,6 @@ final class AudioVolumeController {
                 break
             }
         }
-        state.busy = pendingDDC != nil
         emit()
     }
 
@@ -573,7 +531,6 @@ final class AudioVolumeController {
             guard let volume = try? readDDCVolume(pending.serial),
                   let level = VolumeLevel.fromDDC(volume) else {
                 state.error = "Display reports no usable volume range"
-                state.busy = false
                 emit()
                 return
             }
@@ -582,7 +539,6 @@ final class AudioVolumeController {
         }
         guard let maxValue, maxValue > 0 else {
             state.error = "Display reports no usable volume range"
-            state.busy = false
             emit()
             return
         }
@@ -602,7 +558,6 @@ final class AudioVolumeController {
         } catch {
             state.error = error.localizedDescription
         }
-        state.busy = false
         emit()
     }
 }

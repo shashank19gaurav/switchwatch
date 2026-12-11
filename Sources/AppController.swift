@@ -83,7 +83,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
         statusItem?.menu = menu
         UNUserNotificationCenter.current().delegate = self
         loadConfig()
-        syncAudioNameMaps()
         audioController?.startObserving()
         audioController?.refresh()
         refreshNotificationStatus(requestIfNeeded: true)
@@ -1037,9 +1036,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
     }
 
     static func volumeNoteText(state: AudioControlState) -> String? {
-        guard state.level == nil else { return nil }
         if case .unavailable(let reason) = state.active?.backend { return reason }
-        return state.error
+        if let error = state.error, !error.isEmpty { return error }
+        return nil
     }
 
     static func volumeMenuItems(
@@ -1257,7 +1256,6 @@ final class VolumeSliderMenuView: NSView {
     let muteButton = NSButton()
     let readout = NSTextField(labelWithString: "—")
     private(set) var speakerUID: String?
-    private(set) var unavailableReason: String?
     private var tracking = false
     private var deferredState: AudioControlState?
     private let onVolume: (Int, String) -> Void
@@ -1315,10 +1313,8 @@ final class VolumeSliderMenuView: NSView {
         if tracking { deferredState = state; return }
         speakerUID = state.active?.output.uid
         toolTip = nil
-        unavailableReason = nil
         guard let active = state.active else { setUnavailable(); return }
         if case .unavailable(let reason) = active.backend {
-            unavailableReason = reason
             toolTip = reason
             setUnavailable()
             return
@@ -1333,6 +1329,7 @@ final class VolumeSliderMenuView: NSView {
     private func setUnavailable() {
         slider.isEnabled = false
         muteButton.isEnabled = false
+        muteButton.setAccessibilityLabel("Mute")
         slider.doubleValue = 0
         readout.stringValue = "—"
         muteButton.image = applySymbol("speaker.slash.fill")
@@ -1341,6 +1338,7 @@ final class VolumeSliderMenuView: NSView {
     private func updateReadout(percent: Int, muted: Bool) {
         let effective = muted ? 0 : percent
         readout.stringValue = muted ? "Muted" : "\(effective)%"
+        muteButton.setAccessibilityLabel(muted ? "Unmute" : "Mute")
         let name: String
         if muted || effective == 0 { name = "speaker.slash.fill" }
         else if effective < 50 { name = "speaker.wave.1.fill" }

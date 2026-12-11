@@ -1187,17 +1187,18 @@ struct DeviceHardware: DeviceHardwareType {
         }
     }
 
-    private static func audioAddress(
+    static func audioAddress(
         _ selector: AudioObjectPropertySelector,
-        scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal
+        scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,
+        element: AudioObjectPropertyElement = kAudioObjectPropertyElementMain
     ) -> AudioObjectPropertyAddress {
         AudioObjectPropertyAddress(
             mSelector: selector,
             mScope: scope,
-            mElement: kAudioObjectPropertyElementMain)
+            mElement: element)
     }
 
-    private static func audioString(
+    static func audioString(
         _ id: AudioObjectID,
         selector: AudioObjectPropertySelector
     ) -> String? {
@@ -1238,7 +1239,7 @@ struct DeviceHardware: DeviceHardwareType {
         }
     }
 
-    private static func audioChannels(_ id: AudioObjectID, scope: AudioObjectPropertyScope) -> Int {
+    static func audioChannels(_ id: AudioObjectID, scope: AudioObjectPropertyScope) -> Int {
         var address = audioAddress(kAudioDevicePropertyStreamConfiguration, scope: scope)
         var size: UInt32 = 0
         guard AudioObjectGetPropertyDataSize(id, &address, 0, nil, &size) == noErr,
