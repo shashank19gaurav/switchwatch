@@ -101,7 +101,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
         scanInFlight = false
         controlsInFlight = false
         do {
-            _ = try? ConfigLoader.migrateLegacyIfNeeded()
+            try ConfigLoader.migrateLegacyIfNeeded()
             let loaded = try ConfigLoader.load()
             config = loaded
             configError = nil
@@ -871,7 +871,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
     }
 
     static func disconnectedHeaderItems(
-        for entries: [(device: DeskDevice, since: Date)],
+        for entries: [(id: String, name: String, since: Date)],
         timeZone: TimeZone = .current
     ) -> [NSMenuItem] {
         let formatter = DateFormatter()
@@ -879,7 +879,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
         formatter.timeZone = timeZone
         let font = NSFont.systemFont(ofSize: NSFont.menuFont(ofSize: 0).pointSize, weight: .semibold)
         return entries.map { entry in
-            let text = "⚠ Disconnected: \(entry.device.name) (since \(formatter.string(from: entry.since)))"
+            let text = "⚠ Disconnected: \(entry.name) (since \(formatter.string(from: entry.since)))"
             let item = NSMenuItem(title: text, action: nil, keyEquivalent: "")
             item.attributedTitle = NSAttributedString(
                 string: text,

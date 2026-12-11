@@ -166,24 +166,25 @@ struct MonitorEngine {
 
     /// Stable (confirmed) absences of alert-enabled devices that are not
     /// suppressed by the current run, for the status line, icon, and header.
-    var confirmedMissingEntries: [(device: DeskDevice, since: Date)] {
-        var entries: [(device: DeskDevice, since: Date)] = []
+    /// Keeps never-seen saved IDs with an ID fallback so cold-start missing
+    /// devices still trigger the Style B icon and dropdown header.
+    var confirmedMissingEntries: [(id: String, name: String, since: Date)] {
+        var entries: [(id: String, name: String, since: Date)] = []
         for (id, since) in absentSince
         where now.timeIntervalSince(since) >= timing.absenceConfirm
             && alertsEnabled[id] == true && !isSuppressed(id) {
-            guard let device = devices[id] else { continue }
-            entries.append((device: device, since: since))
+            entries.append((id: id, name: devices[id]?.name ?? id, since: since))
         }
         return entries.sorted { left, right in
-            let leftName = left.device.name.lowercased()
-            let rightName = right.device.name.lowercased()
+            let leftName = left.name.lowercased()
+            let rightName = right.name.lowercased()
             if leftName != rightName { return leftName < rightName }
-            return left.device.id < right.device.id
+            return left.id < right.id
         }
     }
 
     var confirmedMissing: Set<String> {
-        Set(confirmedMissingEntries.map(\.device.id))
+        Set(confirmedMissingEntries.map(\.id))
     }
 
     var icon: MonitorIcon {

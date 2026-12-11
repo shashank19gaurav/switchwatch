@@ -853,7 +853,7 @@ private func testMenu(_ t: AppTestRunner) {
     let alertEffects = watchEngine.scanSucceeded([], alerts: ["usb:kb": true, "usb:cam": true], at: dropTime.addingTimeInterval(2))
     t.ok(alertEffects.contains(.notifyMissing("usb:cam", "Fixture Cam")),
          "unexpected webcam disconnect still notifies during handoff")
-    t.equal(watchEngine.confirmedMissingEntries.map(\.device.id), ["usb:cam"],
+    t.equal(watchEngine.confirmedMissingEntries.map(\.id), ["usb:cam"],
             "only the unsuppressed webcam enters confirmedMissingEntries")
     t.equal(watchEngine.confirmedMissingEntries.first?.since, dropTime,
             "confirmedMissingEntries records the original absence timestamp")
@@ -880,6 +880,21 @@ private func testMenu(_ t: AppTestRunner) {
     t.ok(watchEngine.confirmedMissingEntries.isEmpty, "reconnecting the webcam clears missing entries")
     t.ok(AppController.disconnectedHeaderItems(for: watchEngine.confirmedMissingEntries).isEmpty,
          "reconnecting clears the dropdown disconnect header")
+
+    // Cold-start missing device (saved alert ID never scanned in this launch)
+    // still drives confirmedMissing, Style B icon, and dropdown header fallback.
+    var coldEngine = MonitorEngine(timing: MonitorTiming(startupGrace: 0, absenceConfirm: 2), start: t0)
+    _ = coldEngine.scanSucceeded([], alerts: ["usb:missing-cam": true], at: t0)
+    _ = coldEngine.scanSucceeded([], alerts: ["usb:missing-cam": true], at: t0.addingTimeInterval(2))
+    t.equal(coldEngine.confirmedMissingEntries.map(\.id), ["usb:missing-cam"],
+            "a cold-start missing device enters confirmedMissingEntries")
+    t.equal(coldEngine.confirmedMissingEntries.first?.name, "usb:missing-cam",
+            "a never-seen cold-start device falls back to its ID for display")
+    t.equal(coldEngine.icon, .missing, "cold-start missing device sets the missing icon")
+    let coldHeader = AppController.disconnectedHeaderItems(
+        for: coldEngine.confirmedMissingEntries, timeZone: TimeZone(secondsFromGMT: 0)!)
+    t.equal(coldHeader.first?.title, "⚠ Disconnected: usb:missing-cam (since 22:13)",
+            "cold-start missing device still populates the red dropdown header")
 }
 
 // MARK: - Suite entry point
