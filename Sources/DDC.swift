@@ -21,6 +21,8 @@ public struct DisplayIdentity: Codable, Equatable {
     public let vendorID: Int?
     public let productID: Int?
     public let serialNumber: Int?
+    /// CoreAudio UID of this display's HDMI/DisplayPort audio endpoint.
+    public let audioUID: String?
 
     public init(
         serial: String?,
@@ -29,7 +31,8 @@ public struct DisplayIdentity: Codable, Equatable {
         builtin: Bool = false,
         vendorID: Int? = nil,
         productID: Int? = nil,
-        serialNumber: Int? = nil
+        serialNumber: Int? = nil,
+        audioUID: String? = nil
     ) {
         self.serial = serial
         self.name = name
@@ -38,6 +41,17 @@ public struct DisplayIdentity: Codable, Equatable {
         self.vendorID = vendorID
         self.productID = productID
         self.serialNumber = serialNumber
+        self.audioUID = audioUID
+    }
+}
+
+public struct DisplayVolume: Codable, Equatable {
+    public let current: UInt16
+    public let max: UInt16
+
+    public init(current: UInt16, max: UInt16) {
+        self.current = current
+        self.max = max
     }
 }
 
@@ -49,7 +63,7 @@ public enum DDCError: LocalizedError {
     case communication(IOReturn, String)
     case invalidReply(String)
     case unsupportedVCP(UInt8)
-    case verificationFailed(serial: String, expected: UInt8, last: UInt16?)
+    case verificationFailed(serial: String, expected: UInt16, last: UInt16?)
     case lockFailed(String)
 
     public var errorDescription: String? {
@@ -70,7 +84,7 @@ public enum DDCError: LocalizedError {
             return "Display does not support VCP 0x\(String(format: "%02X", code))"
         case .verificationFailed(let serial, let expected, let last):
             let observed = last.map { " (last readback 0x\(String(format: "%04X", $0)))" } ?? " (no readback)"
-            return "Display \(serial) did not confirm input \(expected)\(observed)"
+            return "Display \(serial) did not confirm the requested value \(expected)\(observed)"
         case .lockFailed(let reason):
             return "DDC exchange lock failed: \(reason)"
         }
@@ -84,6 +98,11 @@ struct DDCExchange {
     let writeInput: (UInt8) throws -> Void
 }
 
+struct DDCVolumeExchange {
+    let readVolume: () throws -> DisplayVolume
+    let writeVolume: (UInt16) throws -> Void
+}
+
 public enum DDC {
     // IOAVService takes the I2C chip address, then the sub-address: DDC/CI
     // traffic goes to chip 0x37 at 0x51, EDID comes from chip 0x50 at 0x00.
@@ -92,6 +111,7 @@ public enum DDC {
     static let edidChipAddress: UInt32 = 0x50
     static let edidLength = 128
     static let inputVCP: UInt8 = 0x60
+    static let volumeVCP: UInt8 = 0x62
     static let readAttempts = 4
     static let readWait: TimeInterval = 0.05
     static let retryWait: TimeInterval = 0.05
@@ -106,6 +126,12 @@ public enum DDC {
 
     enum Reply: Equatable {
         case value(UInt16)
+        case unsupported
+        case invalid
+    }
+
+    enum FeatureReply: Equatable {
+        case value(current: UInt16, max: UInt16)
         case unsupported
         case invalid
     }
@@ -134,7 +160,8 @@ public enum DDC {
                     fallback: $0.fallback,
                     vendorID: $0.vendorID,
                     productID: $0.productID,
-                    serialNumber: $0.serialNumber)
+                    serialNumber: $0.serialNumber,
+                    audioUID: $0.audioUID)
             }
         }
     }
@@ -169,6 +196,27 @@ public enum DDC {
         let target = serial.trimmingCharacters(in: .whitespacesAndNewlines)
         try ExchangeLock.withLock {
             try runSetSequence(serial: target, input: input, exchange: makeExchange(for: target))
+        }
+    }
+
+    /// Reads VCP 0x62 (speaker volume) with its maximum.
+    public static func readVolume(serial: String) throws -> DisplayVolume {
+        let target = serial.trimmingCharacters(in: .whitespacesAndNewlines)
+        return try ExchangeLock.withLock {
+            let volume = try makeVolumeExchange(for: target).readVolume()
+            guard volume.max > 0 else {
+                throw DDCError.invalidReply("read volume (zero max)")
+            }
+            return volume
+        }
+    }
+
+    /// Sets VCP 0x62 after validation, then confirms by readback.
+    public static func setVolume(serial: String, value: UInt16) throws -> DisplayVolume {
+        let target = serial.trimmingCharacters(in: .whitespacesAndNewlines)
+        return try ExchangeLock.withLock {
+            try runSetVolumeSequence(
+                serial: target, value: value, exchange: makeVolumeExchange(for: target))
         }
     }
 
@@ -213,7 +261,54 @@ public enum DDC {
                 }
             }
         }
-        throw DDCError.verificationFailed(serial: serial, expected: input, last: last)
+        throw DDCError.verificationFailed(serial: serial, expected: UInt16(input), last: last)
+    }
+
+    private static func makeVolumeExchange(for serial: String) -> DDCVolumeExchange {
+        DDCVolumeExchange(
+            readVolume: {
+                try withAVService(for: serial) { api, av in
+                    try readFeature(api, av, code: volumeVCP)
+                }
+            },
+            writeVolume: { value in
+                try withAVService(for: serial) { api, av in
+                    try writeVCP(api, av, code: volumeVCP, value: value)
+                }
+            }
+        )
+    }
+
+    static func runSetVolumeSequence(
+        serial: String,
+        value: UInt16,
+        exchange: DDCVolumeExchange,
+        attempts: Int = readbackAttempts,
+        interval: TimeInterval = readbackInterval,
+        sleep: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }
+    ) throws -> DisplayVolume {
+        let initial = try exchange.readVolume()
+        guard initial.max > 0 else {
+            throw DDCError.invalidReply("read volume (zero max)")
+        }
+        guard value <= initial.max else {
+            throw DDCError.invalidReply("volume \(value) exceeds max \(initial.max)")
+        }
+        if initial.current == value {
+            return initial
+        }
+        try exchange.writeVolume(value)
+        var last: UInt16?
+        for _ in 0..<attempts {
+            sleep(interval)
+            if let volume = try? exchange.readVolume() {
+                last = volume.current
+                if volume.current == value {
+                    return volume
+                }
+            }
+        }
+        throw DDCError.verificationFailed(serial: serial, expected: value, last: last)
     }
 
     // MARK: - Display matching
@@ -226,6 +321,7 @@ public enum DDC {
         let vendorID: Int?
         let productID: Int?
         let serialNumber: Int?
+        let audioUID: String?
     }
 
     private static func identifiedSinks() throws -> [IdentifiedSink] {
@@ -241,6 +337,7 @@ public enum DDC {
             var vendorID: Int?
             var productID: Int?
             var serialNumber: Int?
+            var audioUID: String?
             if let av = api.create(nil, proxy) {
                 defer { releaseIOAVService(av) }
                 if let edid = readEDID(api, av) {
@@ -249,6 +346,7 @@ public enum DDC {
                     vendorID = edidVendorID(edid)
                     productID = edidProductID(edid)
                     serialNumber = edidSerialNumber(edid)
+                    audioUID = edidAudioUID(edid)
                 }
             }
             IOObjectRetain(proxy)
@@ -259,7 +357,8 @@ public enum DDC {
                 fallback: "reg-\(String(registryID, radix: 16))",
                 vendorID: vendorID,
                 productID: productID,
-                serialNumber: serialNumber
+                serialNumber: serialNumber,
+                audioUID: audioUID
             ))
         }
         return sinks
@@ -367,6 +466,17 @@ public enum DDC {
         return Int(edid[12]) | Int(edid[13]) << 8 | Int(edid[14]) << 16 | Int(edid[15]) << 24
     }
 
+    /// CoreAudio UID macOS builds for a display's HDMI/DP audio endpoint:
+    /// EDID bytes 8..11, then 0000-0000, then bytes 16..23, in the UUID
+    /// layout 8-4-4-4-12.
+    static func edidAudioUID(_ edid: [UInt8]) -> String? {
+        guard edid.count >= 24 else { return nil }
+        let hex = { (range: Range<Int>) in
+            range.map { String(format: "%02X", edid[$0]) }.joined()
+        }
+        return "\(hex(8..<12))-0000-0000-\(hex(16..<18))-\(hex(18..<24))"
+    }
+
     // 18-byte display descriptors at 54, 72, 90, 108; tag 0xFC is the product
     // name, 0xFF the alphanumeric serial. Text is LF-terminated and space-padded.
     static func edidDescriptor(_ edid: [UInt8], tag: UInt8) -> String? {
@@ -420,6 +530,17 @@ public enum DDC {
     }
 
     static func parseVCPReply(_ reply: [UInt8], code: UInt8) -> Reply {
+        switch parseVCPFeatureReply(reply, code: code) {
+        case .value(let current, _):
+            return .value(current)
+        case .unsupported:
+            return .unsupported
+        case .invalid:
+            return .invalid
+        }
+    }
+
+    static func parseVCPFeatureReply(_ reply: [UInt8], code: UInt8) -> FeatureReply {
         let address = UInt8(vcpAddress)
         guard reply.count >= 11,
               reply[0] == 0x6E,
@@ -439,7 +560,9 @@ public enum DDC {
         }
         switch reply[3] {
         case 0x00:
-            return .value(UInt16(reply[8]) << 8 | UInt16(reply[9]))
+            return .value(
+                current: UInt16(reply[8]) << 8 | UInt16(reply[9]),
+                max: UInt16(reply[6]) << 8 | UInt16(reply[7]))
         case 0x01:
             return .unsupported
         default:
@@ -728,6 +851,19 @@ public enum DDC {
     // MARK: - Exchange
 
     private static func readVCP(_ api: IOAVFunctions, _ av: UnsafeMutableRawPointer, code: UInt8) throws -> UInt16 {
+        try readFeatureValues(api, av, code: code).current
+    }
+
+    private static func readFeature(_ api: IOAVFunctions, _ av: UnsafeMutableRawPointer, code: UInt8) throws -> DisplayVolume {
+        let values = try readFeatureValues(api, av, code: code)
+        return DisplayVolume(current: values.current, max: values.max)
+    }
+
+    private static func readFeatureValues(
+        _ api: IOAVFunctions,
+        _ av: UnsafeMutableRawPointer,
+        code: UInt8
+    ) throws -> (current: UInt16, max: UInt16) {
         var lastError = DDCError.invalidReply("read VCP 0x\(String(format: "%02X", code))")
         for attempt in 0..<readAttempts {
             if attempt > 0 {
@@ -750,9 +886,9 @@ public enum DDC {
                 lastError = .communication(readResult, "read reply")
                 continue
             }
-            switch parseVCPReply(reply, code: code) {
-            case .value(let value):
-                return value
+            switch parseVCPFeatureReply(reply, code: code) {
+            case .value(let current, let max):
+                return (current, max)
             case .unsupported:
                 throw DDCError.unsupportedVCP(code)
             case .invalid:

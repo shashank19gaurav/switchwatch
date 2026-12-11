@@ -753,6 +753,21 @@ struct DeviceHardware: DeviceHardwareType {
                 try DDC.setInput(serial: arguments[1], input: UInt8(input))
                 print("verified")
             }
+        case "--hardware-ddc-volume-get" where arguments.count == 2:
+            guard validSerial(arguments[1]) else {
+                return childUsage()
+            }
+            return runChild {
+                try writeJSON(DDC.readVolume(serial: arguments[1]))
+            }
+        case "--hardware-ddc-volume-set" where arguments.count == 3:
+            guard validSerial(arguments[1]),
+                  let value = Int(arguments[2]), (0...65535).contains(value) else {
+                return childUsage()
+            }
+            return runChild {
+                try writeJSON(DDC.setVolume(serial: arguments[1], value: UInt16(value)))
+            }
         case "--hardware-hidpp-set" where arguments.count == 3:
             guard validDeviceID(arguments[1]),
                   let channel = Int(arguments[2]), (1...255).contains(channel) else {
@@ -1172,17 +1187,18 @@ struct DeviceHardware: DeviceHardwareType {
         }
     }
 
-    private static func audioAddress(
+    static func audioAddress(
         _ selector: AudioObjectPropertySelector,
-        scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal
+        scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,
+        element: AudioObjectPropertyElement = kAudioObjectPropertyElementMain
     ) -> AudioObjectPropertyAddress {
         AudioObjectPropertyAddress(
             mSelector: selector,
             mScope: scope,
-            mElement: kAudioObjectPropertyElementMain)
+            mElement: element)
     }
 
-    private static func audioString(
+    static func audioString(
         _ id: AudioObjectID,
         selector: AudioObjectPropertySelector
     ) -> String? {
@@ -1223,7 +1239,7 @@ struct DeviceHardware: DeviceHardwareType {
         }
     }
 
-    private static func audioChannels(_ id: AudioObjectID, scope: AudioObjectPropertyScope) -> Int {
+    static func audioChannels(_ id: AudioObjectID, scope: AudioObjectPropertyScope) -> Int {
         var address = audioAddress(kAudioDevicePropertyStreamConfiguration, scope: scope)
         var size: UInt32 = 0
         guard AudioObjectGetPropertyDataSize(id, &address, 0, nil, &size) == noErr,

@@ -22,9 +22,13 @@ func runDDCTests() throws -> Int {
         check(actual == expected, "\(label): got \(actual), expected \(expected)")
     }
 
-    func reply(_ value: UInt16, result: UInt8 = 0x00, code: UInt8 = 0x60, lengthByte: UInt8 = 0x88) -> [UInt8] {
+    func reply(
+        _ value: UInt16, result: UInt8 = 0x00, code: UInt8 = 0x60,
+        lengthByte: UInt8 = 0x88, max: UInt16 = 100
+    ) -> [UInt8] {
         var bytes: [UInt8] = [
-            0x6E, lengthByte, 0x02, result, code, 0x00, 0x00, 0x64,
+            0x6E, lengthByte, 0x02, result, code, 0x00,
+            UInt8(max >> 8), UInt8(truncatingIfNeeded: max),
             UInt8(value >> 8), UInt8(truncatingIfNeeded: value), 0x00, 0x00,
         ]
         var checksum: UInt8 = 0x50 ^ 0x6E ^ 0x88
@@ -79,6 +83,21 @@ func runDDCTests() throws -> Int {
     equal(DDC.parseVCPReply(reply(0x1B1B, result: 0x02), code: 0x60), .invalid, "Reject unknown result code")
     equal(DDC.parseVCPReply([], code: 0x60), .invalid, "Reject empty reply")
 
+    // MARK: Feature replies (volume)
+
+    equal(DDC.parseVCPFeatureReply(reply(0x1B1B), code: 0x60),
+          .value(current: 0x1B1B, max: 0x0064), "Feature reply carries current and max")
+    equal(DDC.parseVCPFeatureReply(reply(50, code: 0x62), code: 0x62),
+          .value(current: 50, max: 100), "Volume reply carries current and max")
+    equal(DDC.parseVCPFeatureReply(reply(50, code: 0x62, max: 0x1234), code: 0x62),
+          .value(current: 50, max: 0x1234), "Feature reply keeps a 16-bit max")
+    equal(DDC.parseVCPFeatureReply(reply(50, result: 0x01, code: 0x62), code: 0x62),
+          .unsupported, "Feature reply reports unsupported VCP")
+    equal(DDC.parseVCPFeatureReply(reply(50, code: 0x62), code: 0x60),
+          .invalid, "Feature reply rejects another VCP code")
+    equal(DDC.parseVCPFeatureReply(badChecksum, code: 0x60),
+          .invalid, "Feature reply rejects a bad checksum")
+
     // MARK: EDID
 
     let edid = syntheticEDID(productName: "DELL S2725QC", serial: "DEMO001")
@@ -99,6 +118,18 @@ func runDDCTests() throws -> Int {
     var tooShort = [UInt8](repeating: 0, count: 64)
     tooShort[0] = 0x00
     check(!DDC.isEDIDValid(tooShort), "Reject short EDID")
+
+    // MARK: Audio UID
+
+    var audioEDID = [UInt8](repeating: 0, count: 128)
+    audioEDID.replaceSubrange(8..<12, with: [0x10, 0xAC, 0x73, 0xA2])
+    audioEDID.replaceSubrange(16..<18, with: [0x1E, 0x24])
+    audioEDID.replaceSubrange(18..<24, with: [0x01, 0x03, 0x80, 0x3C, 0x22, 0x78])
+    equal(DDC.edidAudioUID(audioEDID), "10AC73A2-0000-0000-1E24-0103803C2278",
+          "Audio UID formats EDID bytes as uppercase UUID")
+    equal(DDC.edidAudioUID(Array(audioEDID.prefix(23))), nil,
+          "Audio UID requires 24 EDID bytes")
+    equal(DDC.edidAudioUID([]), nil, "Audio UID requires a non-empty EDID")
 
     // MARK: Serial matching
 
@@ -174,6 +205,171 @@ func runDDCTests() throws -> Int {
         check(false, "Readback timeout raised \(error)")
     }
     equal(writes, [27], "Readback timeout still sends exactly one Set VCP")
+
+    // MARK: Volume set sequence
+
+    var volumeWrites: [UInt16] = []
+    let alreadyAtTarget = fakeVolumeExchange(
+        read: { DisplayVolume(current: 50, max: 100) },
+        write: { volumeWrites.append($0) })
+    let unchanged = try DDC.runSetVolumeSequence(
+        serial: "DEMO001", value: 50, exchange: alreadyAtTarget,
+        attempts: 2, interval: 0, sleep: { _ in })
+    equal(unchanged, DisplayVolume(current: 50, max: 100), "Already-at-target volume returns the initial read")
+    equal(volumeWrites.count, 0, "Already-at-target volume sends no Set VCP")
+
+    var volumeReads = [DisplayVolume(current: 40, max: 100), DisplayVolume(current: 70, max: 100)]
+    let volumeConfirms = fakeVolumeExchange(
+        read: { volumeReads.removeFirst() },
+        write: { volumeWrites.append($0) })
+    let confirmed = try DDC.runSetVolumeSequence(
+        serial: "DEMO001", value: 70, exchange: volumeConfirms,
+        attempts: 3, interval: 0, sleep: { _ in })
+    equal(confirmed, DisplayVolume(current: 70, max: 100), "Confirmed volume returns the readback")
+    equal(volumeWrites, [70], "Setting volume sends exactly one Set VCP")
+
+    volumeWrites.removeAll()
+    let zeroMax = fakeVolumeExchange(
+        read: { DisplayVolume(current: 0, max: 0) },
+        write: { volumeWrites.append($0) })
+    do {
+        _ = try DDC.runSetVolumeSequence(
+            serial: "DEMO001", value: 10, exchange: zeroMax,
+            attempts: 1, interval: 0, sleep: { _ in })
+        check(false, "Zero-max volume read is rejected")
+    } catch DDCError.invalidReply {
+        check(true, "Zero-max volume read is rejected")
+    } catch {
+        check(false, "Zero-max volume read raised \(error)")
+    }
+    equal(volumeWrites.count, 0, "Zero-max volume read writes nothing")
+
+    let exceedsMax = fakeVolumeExchange(
+        read: { DisplayVolume(current: 40, max: 100) },
+        write: { volumeWrites.append($0) })
+    do {
+        _ = try DDC.runSetVolumeSequence(
+            serial: "DEMO001", value: 101, exchange: exceedsMax,
+            attempts: 1, interval: 0, sleep: { _ in })
+        check(false, "Volume above the maximum is rejected")
+    } catch DDCError.invalidReply {
+        check(true, "Volume above the maximum is rejected")
+    } catch {
+        check(false, "Volume above the maximum raised \(error)")
+    }
+    equal(volumeWrites.count, 0, "Volume above the maximum writes nothing")
+
+    let neverConfirmsVolume = fakeVolumeExchange(
+        read: { DisplayVolume(current: 40, max: 100) },
+        write: { volumeWrites.append($0) })
+    do {
+        _ = try DDC.runSetVolumeSequence(
+            serial: "DEMO002", value: 70, exchange: neverConfirmsVolume,
+            attempts: 2, interval: 0, sleep: { _ in })
+        check(false, "Volume readback timeout throws")
+    } catch DDCError.verificationFailed(let serial, let expected, let last) {
+        check(serial == "DEMO002" && expected == 70, "Volume timeout reports the target")
+        equal(last, 40, "Volume timeout reports the last readback")
+    } catch {
+        check(false, "Volume readback timeout raised \(error)")
+    }
+    equal(volumeWrites, [70], "Volume timeout still sends exactly one Set VCP")
+
+    let clampedVolume = fakeVolumeExchange(
+        read: { DisplayVolume(current: 10, max: 500) },
+        write: { _ in })
+    do {
+        _ = try DDC.runSetVolumeSequence(
+            serial: "DEMO001", value: 300, exchange: clampedVolume,
+            attempts: 1, interval: 0, sleep: { _ in })
+        check(false, "Volume timeout throws")
+    } catch DDCError.verificationFailed(_, let expected, _) {
+        equal(expected, 300, "Volume timeout reports the full 16-bit expected value")
+    } catch {
+        check(false, "Volume timeout raised \(error)")
+    }
+
+    var volumeReadCalls = 0
+    volumeWrites.removeAll()
+    let flakyVolume = fakeVolumeExchange(
+        read: {
+            volumeReadCalls += 1
+            if volumeReadCalls == 2 {
+                throw DDCError.invalidReply("transient")
+            }
+            return DisplayVolume(current: volumeReadCalls == 1 ? 40 : 70, max: 100)
+        },
+        write: { volumeWrites.append($0) })
+    let flakyResult = try DDC.runSetVolumeSequence(
+        serial: "DEMO001", value: 70, exchange: flakyVolume,
+        attempts: 3, interval: 0, sleep: { _ in })
+    equal(flakyResult, DisplayVolume(current: 70, max: 100), "Volume readback retries after a failed read")
+    equal(volumeWrites, [70], "Volume retry sends no extra Set VCP")
+
+    // MARK: Volume child usage
+
+    equal(DeviceHardware.child(["--hardware-ddc-volume-get", " M1"]), 2,
+          "A padded volume-get serial is usage")
+    equal(DeviceHardware.child(["--hardware-ddc-volume-set", "M1", "70000"]), 2,
+          "A volume-set value above 65535 is usage")
+
+    // MARK: Volume subprocess
+
+    let runner = VolumeFakeRunner()
+    let service = DDCService(
+        executable: URL(fileURLWithPath: "/tmp/SwitchWatch"), runner: runner)
+    runner.output = ProcessOutput(status: 0, stdout: #"{"current":50,"max":100}"#, stderr: "")
+    let readVolume = try service.readVolume(serial: "DEMO001")
+    equal(readVolume, DisplayVolume(current: 50, max: 100), "DDCService readVolume decodes child JSON")
+    equal(runner.invocations.last, ["--hardware-ddc-volume-get", "DEMO001"],
+          "DDCService readVolume uses the volume-get child flag")
+
+    runner.output = ProcessOutput(status: 0, stdout: #"{"current":70,"max":100}"#, stderr: "")
+    let setVolume = try service.setVolume(serial: "DEMO001", value: 70)
+    equal(setVolume, DisplayVolume(current: 70, max: 100), "DDCService setVolume decodes child JSON")
+    equal(runner.invocations.last, ["--hardware-ddc-volume-set", "DEMO001", "70"],
+          "DDCService setVolume uses the volume-set child flag")
+
+    runner.output = ProcessOutput(status: 3, stdout: "", stderr: "last volume 0x0028\n")
+    do {
+        _ = try service.setVolume(serial: "DEMO001", value: 70)
+        check(false, "A status-3 volume set throws")
+    } catch DDCServiceError.unverified(let detail) {
+        check(detail.contains("0x0028"), "A status-3 volume set stays unverified")
+    } catch {
+        check(false, "A status-3 volume set threw \(error)")
+    }
+
+    runner.output = ProcessOutput(status: 1, stdout: "", stderr: "denied\n")
+    do {
+        _ = try service.readVolume(serial: "DEMO001")
+        check(false, "A failed volume read throws")
+    } catch DDCServiceError.childFailed(let detail) {
+        check(detail.contains("denied"), "A failed volume read is a child failure")
+    } catch {
+        check(false, "A failed volume read threw \(error)")
+    }
+
+    runner.output = ProcessOutput(status: 0, stdout: "not json", stderr: "")
+    do {
+        _ = try service.readVolume(serial: "DEMO001")
+        check(false, "Unparseable volume output throws")
+    } catch DDCServiceError.unverified {
+        check(true, "Unparseable volume output is unverified")
+    } catch {
+        check(false, "Unparseable volume output threw \(error)")
+    }
+
+    runner.error = ProcessRunError.timedOut(15)
+    do {
+        _ = try service.setVolume(serial: "DEMO001", value: 70)
+        check(false, "A timed-out volume set throws")
+    } catch DDCServiceError.unverified(let detail) {
+        check(detail.contains("timed out"), "A timed-out volume set is unverified")
+    } catch {
+        check(false, "A timed-out volume set threw \(error)")
+    }
+    runner.error = nil
 
     // MARK: Capabilities
 
@@ -292,6 +488,25 @@ private func fakeExchange(
     write: @escaping (UInt8) throws -> Void
 ) -> DDCExchange {
     DDCExchange(readInput: read, writeInput: write)
+}
+
+private func fakeVolumeExchange(
+    read: @escaping () throws -> DisplayVolume,
+    write: @escaping (UInt16) throws -> Void
+) -> DDCVolumeExchange {
+    DDCVolumeExchange(readVolume: read, writeVolume: write)
+}
+
+private final class VolumeFakeRunner: ProcessRunning {
+    var output = ProcessOutput(status: 0, stdout: "", stderr: "")
+    var error: Error?
+    private(set) var invocations: [[String]] = []
+
+    func run(executable: URL, arguments: [String], timeout: TimeInterval) throws -> ProcessOutput {
+        invocations.append(arguments)
+        if let error { throw error }
+        return output
+    }
 }
 
 private func syntheticEDID(productName: String?, serial: String?) -> [UInt8] {
