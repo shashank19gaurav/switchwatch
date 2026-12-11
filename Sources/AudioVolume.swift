@@ -408,7 +408,6 @@ final class AudioVolumeController {
                 self.emit()
             case .ddc(let serial):
                 self.pendingDDC = (uid, serial, clamped, self.state.level?.ddcMax)
-                self.emit()
                 self.scheduleDDCWriteIfNeeded()
             case .unavailable(let reason):
                 self.state.error = reason
@@ -461,7 +460,6 @@ final class AudioVolumeController {
                     self.state.mutedRestorePercent = nil
                 }
                 self.pendingDDC = (uid, serial, percent, self.state.level?.ddcMax)
-                self.emit()
                 self.scheduleDDCWriteIfNeeded()
             case .unavailable(let reason):
                 self.state.error = reason
@@ -558,6 +556,6 @@ final class AudioVolumeController {
         } catch {
             state.error = error.localizedDescription
         }
-        emit()
+        if pendingDDC == nil { emit() }
     }
 }

@@ -773,10 +773,30 @@ private func testAudioMenu(_ t: AppTestRunner) {
     t.equal(dragView?.speakerUID, "uid-hdmi", "mid-drag refresh does not rebind the gesture UID")
     dragView?.slider.doubleValue = 70
     dragView?.slider.sendAction(dragView?.slider.action, to: dragView?.slider.target)
-    t.ok(dragCalls.last?.1 == "uid-hdmi", "queued drag events still write for speaker A")
+    t.ok(dragCalls.isEmpty, "DDC drag defers the I2C write until mouse-up so volume does not jump")
+    t.equal(dragView?.readout.stringValue, "70%", "DDC drag still updates the readout live")
     dragView?.endTracking()
-    t.equal(dragView?.speakerUID, "uid-usbc", "deferred state applies after mouse-up")
+    t.equal(dragCalls.count, 1, "DDC drag sends exactly one write on mouse-up")
+    t.ok(dragCalls.last?.0 == 70 && dragCalls.last?.1 == "uid-hdmi", "mouse-up commits final value for speaker A")
+    t.equal(dragView?.speakerUID, "uid-usbc", "deferred speaker change applies after mouse-up")
     t.equal(dragView?.slider.doubleValue, 5, "deferred level applies after mouse-up")
+
+    // Same-speaker stale refresh during a DDC drag must not snap the thumb back on mouse-up.
+    var smoothCalls: [(Int, String)] = []
+    let smoothItems = AppController.volumeMenuItems(
+        state: AudioControlState(speakers: speakers, active: hdmi,
+                                 level: VolumeLevel(percent: 100, isMuted: false)),
+        onVolume: { smoothCalls.append(($0, $1)) }, onMute: { _ in })
+    let smoothView = smoothItems.first?.view as? VolumeSliderMenuView
+    smoothView?.beginTracking()
+    smoothView?.slider.doubleValue = 40
+    smoothView?.slider.sendAction(smoothView?.slider.action, to: smoothView?.slider.target)
+    smoothView?.configure(state: AudioControlState(
+        speakers: speakers, active: hdmi, level: VolumeLevel(percent: 100, isMuted: false)))
+    smoothView?.endTracking()
+    t.equal(smoothView?.slider.doubleValue, 40, "stale same-speaker refresh does not snap thumb back to 100%")
+    t.equal(smoothCalls.count, 1, "one smooth DDC write is sent")
+    t.ok(smoothCalls.first?.0 == 40 && smoothCalls.first?.1 == "uid-hdmi", "write targets 40% on the bound speaker")
 
     // Regression: audioStateChanged must rebuild the submenu by populating
     // the live submenu directly, never by reparenting items from a throwaway

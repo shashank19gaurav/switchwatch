@@ -1256,7 +1256,9 @@ final class VolumeSliderMenuView: NSView {
     let muteButton = NSButton()
     let readout = NSTextField(labelWithString: "—")
     private(set) var speakerUID: String?
+    private var isDDC = false
     private var tracking = false
+    private var dragDirty = false
     private var deferredState: AudioControlState?
     private let onVolume: (Int, String) -> Void
     private let onMute: (String) -> Void
@@ -1286,12 +1288,26 @@ final class VolumeSliderMenuView: NSView {
     }
 
     /// Test/driving seam: simulate the full mouseDown…mouseUp gesture.
-    func beginTracking() { tracking = true }
+    func beginTracking() {
+        tracking = true
+        dragDirty = false
+    }
+
     func endTracking() {
         tracking = false
+        let dirty = dragDirty
+        dragDirty = false
+        let boundUID = speakerUID
+        if dirty && isDDC, let uid = boundUID {
+            onVolume(Int(slider.doubleValue.rounded()), uid)
+        }
         if let pending = deferredState {
             deferredState = nil
-            configure(state: pending)
+            // Keep the thumb where the user released it; only apply a deferred
+            // state if the user didn't drag or the active speaker changed.
+            if !dirty || pending.active?.output.uid != boundUID {
+                configure(state: pending)
+            }
         }
     }
 
@@ -1315,10 +1331,12 @@ final class VolumeSliderMenuView: NSView {
         toolTip = nil
         guard let active = state.active else { setUnavailable(); return }
         if case .unavailable(let reason) = active.backend {
+            isDDC = false
             toolTip = reason
             setUnavailable()
             return
         }
+        if case .ddc = active.backend { isDDC = true } else { isDDC = false }
         slider.isEnabled = true
         muteButton.isEnabled = true
         guard let level = state.level else { setUnavailable(); return }
@@ -1354,8 +1372,12 @@ final class VolumeSliderMenuView: NSView {
     @objc private func sliderChanged() {
         guard let uid = speakerUID else { return }
         let percent = Int(slider.doubleValue.rounded())
-        readout.stringValue = "\(percent)%"
-        muteButton.image = applySymbol(percent == 0 ? "speaker.slash.fill" : (percent < 50 ? "speaker.wave.1.fill" : "speaker.wave.2.fill"))
+        updateReadout(percent: percent, muted: percent == 0)
+        if tracking && isDDC {
+            dragDirty = true
+            return
+        }
+        if tracking { dragDirty = true }
         onVolume(percent, uid)
     }
 
