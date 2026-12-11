@@ -67,22 +67,27 @@ struct Config: Codable {
     /// Optional user-assigned labels by stable device ID (e.g. "Monitor 1"),
     /// rendered as "<label> (<productName>)" when distinct from the product name.
     var deviceNames: [String: String] = [:]
+    /// Last-seen product names by stable device ID so offline devices keep a
+    /// friendly name in Settings and disconnect headers instead of raw keys.
+    var cachedProductNames: [String: String] = [:]
     var legacyPeripherals: PeripheralsConfig?
 
     init(
         profiles: [SwitchProfile] = [],
         alertPreferences: [String: Bool] = [:],
         deviceNames: [String: String] = [:],
+        cachedProductNames: [String: String] = [:],
         legacyPeripherals: PeripheralsConfig? = nil
     ) {
         self.profiles = profiles
         self.alertPreferences = alertPreferences
         self.deviceNames = deviceNames
+        self.cachedProductNames = cachedProductNames
         self.legacyPeripherals = legacyPeripherals
     }
 
     private enum CodingKeys: String, CodingKey {
-        case profiles, alertPreferences, deviceNames, peripherals
+        case profiles, alertPreferences, deviceNames, cachedProductNames, peripherals
     }
 
     init(from decoder: Decoder) throws {
@@ -92,6 +97,8 @@ struct Config: Codable {
             [String: Bool].self, forKey: .alertPreferences) ?? [:]
         deviceNames = try container.decodeIfPresent(
             [String: String].self, forKey: .deviceNames) ?? [:]
+        cachedProductNames = try container.decodeIfPresent(
+            [String: String].self, forKey: .cachedProductNames) ?? [:]
         // A missing or malformed peripherals block leaves the rest usable;
         // each legacy role then reports its own issue instead of failing.
         legacyPeripherals = (try? container.decodeIfPresent(
@@ -105,7 +112,77 @@ struct Config: Codable {
         if !deviceNames.isEmpty {
             try container.encode(deviceNames, forKey: .deviceNames)
         }
+        if !cachedProductNames.isEmpty {
+            try container.encode(cachedProductNames, forKey: .cachedProductNames)
+        }
         try container.encodeIfPresent(legacyPeripherals, forKey: .peripherals)
+    }
+
+    static func isRawDeviceKey(_ value: String) -> Bool {
+        let lower = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let prefixes = [
+            "bluetooth:", "usb:", "display:", "display-inventory:",
+            "edid:", "audio:", "hid:", "pending:",
+        ]
+        return prefixes.contains { lower.hasPrefix($0) }
+    }
+
+    static func genericFallbackName(for id: String) -> String {
+        let lower = id.lowercased()
+        if lower.hasPrefix("display:") || lower.hasPrefix("display-inventory:") || lower.hasPrefix("edid:") {
+            return "Display"
+        }
+        if lower.hasPrefix("bluetooth:") { return "Bluetooth Device" }
+        if lower.hasPrefix("usb:") { return "USB Device" }
+        if lower.hasPrefix("audio:") { return "Audio Device" }
+        if lower.hasPrefix("hid:") { return "HID Device" }
+        return "Device"
+    }
+
+    static func isGenericDeviceName(_ value: String) -> Bool {
+        switch value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "", "device", "usb device", "bluetooth device", "display", "audio device",
+             "audio input", "audio output", "hid device":
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Resolves a user-facing label for a device ID, never returning a raw
+    /// stable key (e.g. `bluetooth:…`, `usb:…`, `display:…`, `edid:…`).
+    /// Prefers a specific product name over a generic placeholder.
+    static func friendlyName(
+        for id: String,
+        productName: String? = nil,
+        cachedNames: [String: String] = [:],
+        customNames: [String: String] = [:]
+    ) -> String {
+        func clean(_ raw: String?) -> String? {
+            guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !trimmed.isEmpty,
+                  !isRawDeviceKey(trimmed) else { return nil }
+            return trimmed
+        }
+        let live = clean(productName)
+        let cached = clean(cachedNames[id])
+        let product: String?
+        if let live, !isGenericDeviceName(live) {
+            product = live
+        } else if let cached, !isGenericDeviceName(cached) {
+            product = cached
+        } else {
+            product = live ?? cached
+        }
+        let custom = clean(customNames[id])
+        if let custom {
+            if let product, !isGenericDeviceName(product),
+               custom.caseInsensitiveCompare(product) != .orderedSame {
+                return "\(custom) (\(product))"
+            }
+            return custom
+        }
+        return product ?? genericFallbackName(for: id)
     }
 
     static func displayName(
@@ -113,15 +190,7 @@ struct Config: Codable {
         productName: String,
         customNames: [String: String]
     ) -> String {
-        guard let raw = customNames[id]?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !raw.isEmpty else {
-            return productName
-        }
-        let trimmedProduct = productName.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmedProduct.isEmpty || raw.caseInsensitiveCompare(trimmedProduct) == .orderedSame {
-            return raw
-        }
-        return "\(raw) (\(trimmedProduct))"
+        friendlyName(for: id, productName: productName, cachedNames: [:], customNames: customNames)
     }
 
     var peripherals: PeripheralsConfig { legacyPeripherals ?? PeripheralsConfig() }

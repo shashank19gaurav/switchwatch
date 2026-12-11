@@ -82,23 +82,39 @@ enum HandoffReporting {
 struct ProfileExecutor {
     let hardware: any DeviceHardwareType
 
-    func run(profile: SwitchProfile) -> HandoffReport {
-        execute(steps: profile.steps)
+    func run(
+        profile: SwitchProfile,
+        cachedNames: [String: String] = [:],
+        customNames: [String: String] = [:]
+    ) -> HandoffReport {
+        execute(steps: profile.steps, cachedNames: cachedNames, customNames: customNames)
     }
 
-    func run(step: SwitchStep) -> HandoffReport {
-        execute(steps: [step])
+    func run(
+        step: SwitchStep,
+        cachedNames: [String: String] = [:],
+        customNames: [String: String] = [:]
+    ) -> HandoffReport {
+        execute(steps: [step], cachedNames: cachedNames, customNames: customNames)
     }
 
-    private func execute(steps: [SwitchStep]) -> HandoffReport {
+    private func execute(
+        steps: [SwitchStep],
+        cachedNames: [String: String],
+        customNames: [String: String]
+    ) -> HandoffReport {
         var report = HandoffReport()
+        func label(_ id: String, product: String? = nil) -> String {
+            Config.friendlyName(
+                for: id, productName: product, cachedNames: cachedNames, customNames: customNames)
+        }
 
         // Unresolved steps (nil value) block the whole run before any scan.
         for step in steps where step.value == nil {
             report.steps.append(.init(
                 title: "Preflight",
                 status: .failed,
-                detail: "Step for \(step.deviceID) has no value chosen. Nothing was written."))
+                detail: "Step for \(label(step.deviceID)) has no value chosen. Nothing was written."))
             return report
         }
 
@@ -127,7 +143,7 @@ struct ProfileExecutor {
                 report.steps.append(.init(
                     title: "Preflight",
                     status: .failed,
-                    detail: "\(step.deviceID) is targeted more than once. Nothing was written."))
+                    detail: "\(label(step.deviceID)) is targeted more than once. Nothing was written."))
                 return report
             }
             guard let value = step.value else { continue }
@@ -138,14 +154,14 @@ struct ProfileExecutor {
                 report.steps.append(.init(
                     title: "Preflight",
                     status: .failed,
-                    detail: "\(step.deviceID) (\(step.kind.rawValue)) was not found among detected controls. Nothing was written."))
+                    detail: "\(label(step.deviceID)) (\(step.kind.rawValue)) was not found among detected controls. Nothing was written."))
                 return report
             }
             if matches.count > 1 {
                 report.steps.append(.init(
                     title: "Preflight",
                     status: .failed,
-                    detail: "\(matches.count) controls match \(step.deviceID); the target is ambiguous. Nothing was written."))
+                    detail: "\(matches.count) controls match \(label(step.deviceID)); the target is ambiguous. Nothing was written."))
                 return report
             }
             let control = matches[0]
@@ -154,7 +170,7 @@ struct ProfileExecutor {
                 report.steps.append(.init(
                     title: "Preflight",
                     status: .failed,
-                    detail: "\(control.device.name) does not support value \(value); supported: \(offered). Nothing was written."))
+                    detail: "\(label(step.deviceID, product: control.device.name)) does not support value \(value); supported: \(offered). Nothing was written."))
                 return report
             }
             resolved.append(Resolved(step: step, control: control, choiceName: choice.name))
@@ -171,7 +187,8 @@ struct ProfileExecutor {
             + resolved.filter { $0.control.device.category == .pointer }
 
         for item in ordered {
-            let title = "\(item.control.device.name): \(item.choiceName)"
+            let stepLabel = label(item.step.deviceID, product: item.control.device.name)
+            let title = "\(stepLabel): \(item.choiceName)"
             do {
                 try hardware.apply(item.step)
                 let already = item.control.current == item.step.value
@@ -190,10 +207,12 @@ struct ProfileExecutor {
             } catch {
                 let status = Self.status(for: error)
                 let outcome = status == .unverified ? "could not be verified" : "failed"
+                let sanitized = AppText.describe(error)
+                    .replacingOccurrences(of: item.step.deviceID, with: stepLabel)
                 report.steps.append(.init(
                     title: title,
                     status: status,
-                    detail: "\(item.choiceName) \(outcome): \(AppText.describe(error)). No retry and no rollback; stopping."))
+                    detail: "\(item.choiceName) \(outcome): \(sanitized). No retry and no rollback; stopping."))
                 return report
             }
         }

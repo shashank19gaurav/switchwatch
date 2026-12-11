@@ -28,6 +28,7 @@ final class SettingsStore: ObservableObject {
     let controls: [DeviceControl]
     let allDevices: [DeskDevice]
     let customNames: [String: String]
+    let cachedNames: [String: String]
     private var onSave: SaveHandler?
 
     init(
@@ -35,6 +36,7 @@ final class SettingsStore: ObservableObject {
         controls: [DeviceControl],
         devices: [DeskDevice],
         customNames: [String: String] = [:],
+        cachedNames: [String: String] = [:],
         onSave: SaveHandler? = nil
     ) {
         let normalized = profiles.map { Self.normalized($0) }
@@ -43,8 +45,13 @@ final class SettingsStore: ObservableObject {
         self.nameDraft = normalized.first?.system ?? ""
         self.controls = controls
         self.customNames = customNames
+        self.cachedNames = cachedNames
         self.allDevices = Self.deviceUniverse(
-            inventory: devices, controls: controls, profiles: normalized, customNames: customNames)
+            inventory: devices,
+            controls: controls,
+            profiles: normalized,
+            customNames: customNames,
+            cachedNames: cachedNames)
         self.onSave = onSave
     }
 
@@ -75,7 +82,8 @@ final class SettingsStore: ObservableObject {
         inventory: [DeskDevice],
         controls: [DeviceControl],
         profiles: [SwitchProfile],
-        customNames: [String: String] = [:]
+        customNames: [String: String] = [:],
+        cachedNames: [String: String] = [:]
     ) -> [DeskDevice] {
         var byID: [String: DeskDevice] = [:]
         for device in inventory { byID[device.id] = device }
@@ -88,11 +96,23 @@ final class SettingsStore: ObservableObject {
             referenced.formUnion(profile.steps.map(\.deviceID))
         }
         for id in referenced where byID[id] == nil {
-            byID[id] = DeskDevice(id: id, name: id, category: .usb)
+            let lower = id.lowercased()
+            let category: DeviceCategory
+            if lower.hasPrefix("display:") || lower.hasPrefix("display-inventory:") || lower.hasPrefix("edid:") {
+                category = .display
+            } else if lower.hasPrefix("bluetooth:") {
+                category = .pointer
+            } else {
+                category = .usb
+            }
+            let name = Config.friendlyName(for: id, cachedNames: cachedNames)
+            byID[id] = DeskDevice(id: id, name: name, category: category)
         }
         return byID.values.sorted { left, right in
-            let leftName = Config.displayName(for: left.id, productName: left.name, customNames: customNames)
-            let rightName = Config.displayName(for: right.id, productName: right.name, customNames: customNames)
+            let leftName = Config.friendlyName(
+                for: left.id, productName: left.name, cachedNames: cachedNames, customNames: customNames)
+            let rightName = Config.friendlyName(
+                for: right.id, productName: right.name, cachedNames: cachedNames, customNames: customNames)
             if leftName != rightName { return leftName < rightName }
             return left.id < right.id
         }
@@ -101,12 +121,13 @@ final class SettingsStore: ObservableObject {
     func displayName(for deviceID: String) -> String {
         let product = controls.first { $0.device.id == deviceID }?.device.name
             ?? allDevices.first { $0.id == deviceID }?.name
-            ?? deviceID
-        return Config.displayName(for: deviceID, productName: product, customNames: customNames)
+        return Config.friendlyName(
+            for: deviceID, productName: product, cachedNames: cachedNames, customNames: customNames)
     }
 
     func displayName(for device: DeskDevice) -> String {
-        Config.displayName(for: device.id, productName: device.name, customNames: customNames)
+        Config.friendlyName(
+            for: device.id, productName: device.name, cachedNames: cachedNames, customNames: customNames)
     }
 
     func actionLabel(for kind: DeviceControlKind) -> String {
@@ -285,14 +306,14 @@ private struct SettingsRootView: View {
     @ObservedObject var store: SettingsStore
 
     var body: some View {
-        NavigationSplitView(columnVisibility: .constant(.all)) {
+        HStack(spacing: 0) {
             sidebar
-                .navigationSplitViewColumnWidth(min: 170, ideal: 185, max: 210)
-        } detail: {
+                .frame(width: 195)
+            Divider()
             detailPane
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .navigationSplitViewStyle(.balanced)
-        .frame(width: 740, height: 520)
+        .frame(width: 760, height: 640)
     }
 
     private var sidebar: some View {
@@ -377,6 +398,7 @@ private struct SettingsRootView: View {
 
                 Section {
                     StepsTableSection(store: store, steps: profile.steps)
+                        .listRowInsets(EdgeInsets())
                 } header: {
                     Text(SettingsWindowController.sectionTitles[1])
                         .accessibilityIdentifier("settings.section.steps")
@@ -528,13 +550,8 @@ private struct StepsTableSection: View {
             }
             .padding(.horizontal, 6)
             .padding(.vertical, 4)
-            .background(Color(nsColor: .quaternaryLabelColor).opacity(0.10))
+            .background(Color(nsColor: .quaternaryLabelColor).opacity(0.08))
         }
-        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .stroke(Color(nsColor: .separatorColor), lineWidth: 1)
-        )
     }
 
     private func stepRow(index: Int, step: SwitchStep) -> some View {
@@ -580,6 +597,8 @@ private struct StepsTableSection: View {
                 .labelsHidden()
                 .pickerStyle(.menu)
                 .controlSize(.small)
+                .fixedSize()
+                Spacer(minLength: 0)
             }
             .frame(width: 145, alignment: .leading)
         }
@@ -613,6 +632,7 @@ final class SettingsWindowController: NSObject {
         controls: [DeviceControl],
         devices: [DeskDevice] = [],
         customNames: [String: String] = [:],
+        cachedNames: [String: String] = [:],
         onSave: @escaping SaveHandler
     ) {
         let controller = shared ?? SettingsWindowController()
@@ -622,6 +642,7 @@ final class SettingsWindowController: NSObject {
             controls: controls,
             devices: devices,
             customNames: customNames,
+            cachedNames: cachedNames,
             onSave: onSave)
         controller.store = store
         let win = controller.makeOrReuseWindow(store: store)
@@ -635,6 +656,7 @@ final class SettingsWindowController: NSObject {
         controls: [DeviceControl],
         devices: [DeskDevice] = [],
         customNames: [String: String] = [:],
+        cachedNames: [String: String] = [:],
         onSave: SaveHandler? = nil
     ) -> (window: NSWindow, store: SettingsStore) {
         let store = SettingsStore(
@@ -642,6 +664,7 @@ final class SettingsWindowController: NSObject {
             controls: controls,
             devices: devices,
             customNames: customNames,
+            cachedNames: cachedNames,
             onSave: onSave)
         let controller = SettingsWindowController()
         controller.store = store
@@ -656,7 +679,7 @@ final class SettingsWindowController: NSObject {
             return existing
         }
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 740, height: 520),
+            contentRect: NSRect(x: 0, y: 0, width: 760, height: 640),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false)

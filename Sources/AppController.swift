@@ -156,6 +156,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
                     self.displayScanInFlight = false
                     guard let displays else { return }
                     let prefs = self.config?.alertPreferences ?? [:]
+                    self.rememberProductNames(displays)
                     self.updateEngine {
                         $0.scanSucceeded(displays, alerts: prefs, scope: .displays, startedAt: sampledAt, at: Date())
                     }
@@ -181,6 +182,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
                 switch result {
                 case .success(let devices):
                     self.latestPeripherals = devices
+                    self.rememberProductNames(devices)
                     self.bindPendingDevices()
                     // Pass the stored preferences verbatim; the engine
                     // resolves category defaults itself. Resolving here
@@ -207,6 +209,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
                 guard generation == self.controlsGeneration else { return }
                 self.controlsInFlight = false
                 self.cachedControls = controls
+                self.rememberProductNames(controls.map(\.device))
                 self.bindPendingDevices()
                 self.refreshUI()
             }
@@ -257,16 +260,21 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
               let profile = config?.profiles.first(where: { $0.id.uuidString == profileID }) else { return }
         // An unresolved step stays clickable so the click can name its
         // blocker; it stops here, before any scan or write.
-        guard Self.profileBlocker(profile, controls: cachedControls, present: { [weak self] in
-            self?.showBlocker($0)
-        }) == nil else { return }
+        let customNames = config?.deviceNames ?? [:]
+        let cachedNames = config?.cachedProductNames ?? [:]
+        guard Self.profileBlocker(
+            profile, controls: cachedControls,
+            customNames: customNames, cachedNames: cachedNames,
+            present: { [weak self] in self?.showBlocker($0) }
+        ) == nil else { return }
         busy = true
         lastReport = nil
         lastReportTitle = profile.system
         updateEngine { $0.beginSwitch(expectedDepartures: Set(profile.expectedDepartures), at: Date()) }
         let executor = self.executor
         hardwareQueue.async {
-            let report = executor.run(profile: profile)
+            let report = executor.run(
+                profile: profile, cachedNames: cachedNames, customNames: customNames)
             let finishedAt = Date()
             DispatchQueue.main.async {
                 self.finish(report: report, title: profile.system, profile: profile, finishedAt: finishedAt)
@@ -279,13 +287,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
     @objc private func runStep(_ sender: NSMenuItem) {
         guard Thread.isMainThread, commandBlockers().isEmpty,
               let step = sender.representedObject as? SwitchStep else { return }
+        let customNames = config?.deviceNames ?? [:]
+        let cachedNames = config?.cachedProductNames ?? [:]
         busy = true
         lastReport = nil
         lastReportTitle = stepTitle(step)
         updateEngine { $0.beginSingleStep(at: Date()) }
         let executor = self.executor
         hardwareQueue.async {
-            let report = executor.run(step: step)
+            let report = executor.run(
+                step: step, cachedNames: cachedNames, customNames: customNames)
             let finishedAt = Date()
             DispatchQueue.main.async {
                 self.finish(report: report, title: self.stepTitle(step), profile: nil, finishedAt: finishedAt)
@@ -294,13 +305,24 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
     }
 
     private func stepTitle(_ step: SwitchStep) -> String {
+        let customNames = config?.deviceNames ?? [:]
+        let cachedNames = config?.cachedProductNames ?? [:]
         if let control = cachedControls.first(where: {
             $0.device.id == step.deviceID && $0.kind == step.kind
         }), let value = step.value,
            let choice = control.choices.first(where: { $0.value == value }) {
-            return "\(control.device.name): \(choice.name)"
+            let name = Config.friendlyName(
+                for: step.deviceID,
+                productName: control.device.name,
+                cachedNames: cachedNames,
+                customNames: customNames)
+            return "\(name): \(choice.name)"
         }
-        return step.deviceID
+        return Config.friendlyName(
+            for: step.deviceID,
+            productName: engine?.devices[step.deviceID]?.name,
+            cachedNames: cachedNames,
+            customNames: customNames)
     }
 
     /// A click that cannot run names its blocker instead of doing nothing.
@@ -382,7 +404,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
         for effect in effects {
             switch effect {
             case .notifyMissing(let id, let name):
-                let title = engine?.devices[id]?.name ?? name
+                let title = Config.friendlyName(
+                    for: id,
+                    productName: engine?.devices[id]?.name ?? name,
+                    cachedNames: config?.cachedProductNames ?? [:],
+                    customNames: config?.deviceNames ?? [:])
                 guard let attempt = engine?.alertAttempt(for: id) else { continue }
                 post(
                     title: "Device missing",
@@ -459,13 +485,42 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
         NSWorkspace.shared.open(folder)
     }
 
+    private func rememberProductNames(_ devices: [DeskDevice]) {
+        guard var current = config else { return }
+        var changed = false
+        for device in devices {
+            let trimmed = device.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty,
+                  !Config.isRawDeviceKey(trimmed),
+                  !Config.isGenericDeviceName(trimmed) else { continue }
+            if current.cachedProductNames[device.id] != trimmed {
+                current.cachedProductNames[device.id] = trimmed
+                changed = true
+            }
+        }
+        guard changed else { return }
+        if configError == nil {
+            if (try? ConfigLoader.save(current)) != nil {
+                config = current
+            }
+        } else {
+            // First-run in-memory config: keep cached names in memory until saved.
+            config = current
+        }
+    }
+
     @objc private func openSettings() {
         let profiles = config?.profiles ?? []
         let controls = cachedControls
         let devices = engine.map { Array($0.devices.values) } ?? []
         let customNames = config?.deviceNames ?? [:]
+        let cachedNames = config?.cachedProductNames ?? [:]
         SettingsWindowController.show(
-            profiles: profiles, controls: controls, devices: devices, customNames: customNames
+            profiles: profiles,
+            controls: controls,
+            devices: devices,
+            customNames: customNames,
+            cachedNames: cachedNames
         ) { [weak self] saved in
             self?.saveProfiles(saved) ?? false
         }
@@ -526,9 +581,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
     private func rebuildMenu() {
         menu.removeAllItems()
         let customNames = config?.deviceNames ?? [:]
+        let cachedNames = config?.cachedProductNames ?? [:]
 
         if let missing = engine?.confirmedMissingEntries, !missing.isEmpty {
-            for item in Self.disconnectedHeaderItems(for: missing, customNames: customNames) {
+            for item in Self.disconnectedHeaderItems(
+                for: missing, customNames: customNames, cachedNames: cachedNames) {
                 menu.addItem(item)
             }
             menu.addItem(.separator())
@@ -542,7 +599,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
         if let profiles = config?.profiles, configError == nil, !profiles.isEmpty {
             for profile in profiles {
                 menu.addItem(Self.switchItem(
-                    for: profile, blockers: blockers, controls: cachedControls, target: self))
+                    for: profile,
+                    blockers: blockers,
+                    controls: cachedControls,
+                    customNames: customNames,
+                    cachedNames: cachedNames,
+                    target: self))
             }
         } else if configError == nil {
             let item = NSMenuItem(title: "No profiles yet — open Settings", action: nil, keyEquivalent: "")
@@ -560,6 +622,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
             logitechs: logitechs,
             blockers: blockers,
             customNames: customNames,
+            cachedNames: cachedNames,
             target: self) {
             menu.addItem(controls)
         } else if configError == nil {
@@ -577,13 +640,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
                 menu.addItem(item)
             }
             let sorted = engine.devices.values.sorted { left, right in
-                let leftName = Config.displayName(for: left.id, productName: left.name, customNames: customNames)
-                let rightName = Config.displayName(for: right.id, productName: right.name, customNames: customNames)
+                let leftName = Config.friendlyName(
+                    for: left.id, productName: left.name, cachedNames: cachedNames, customNames: customNames)
+                let rightName = Config.friendlyName(
+                    for: right.id, productName: right.name, cachedNames: cachedNames, customNames: customNames)
                 if leftName != rightName { return leftName < rightName }
                 return left.id < right.id
             }
             for device in sorted {
-                let label = Config.displayName(for: device.id, productName: device.name, customNames: customNames)
+                let label = Config.friendlyName(
+                    for: device.id, productName: device.name, cachedNames: cachedNames, customNames: customNames)
                 let present = engine.presentIDs.contains(device.id)
                 let title = present ? label : "\(label) (missing)"
                 let item = NSMenuItem(
@@ -723,6 +789,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
         for profile: SwitchProfile,
         blockers: [String],
         controls: [DeviceControl],
+        customNames: [String: String] = [:],
+        cachedNames: [String: String] = [:],
         target: AnyObject?
     ) -> NSMenuItem {
         let title = profile.system.lowercased().hasPrefix("switch to ")
@@ -735,7 +803,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
         item.target = target
         item.representedObject = profile.id.uuidString
         item.isEnabled = blockers.isEmpty
-        item.toolTip = unresolvedBlocker(profile, controls: controls)
+        item.toolTip = unresolvedBlocker(
+            profile, controls: controls, customNames: customNames, cachedNames: cachedNames)
             ?? (blockers.isEmpty ? nil : blockers.joined(separator: "; "))
         return item
     }
@@ -744,17 +813,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
     /// value. Clicking such a profile presents this and writes nothing.
     static func unresolvedBlocker(
         _ profile: SwitchProfile,
-        controls: [DeviceControl] = []
+        controls: [DeviceControl] = [],
+        customNames: [String: String] = [:],
+        cachedNames: [String: String] = [:]
     ) -> String? {
         guard let step = profile.steps.first(where: { $0.value == nil }) else { return nil }
-        let name = controls.first {
+        let matched = controls.first {
             $0.device.id == step.deviceID && $0.kind == step.kind
-        }?.device.name ?? step.deviceID
-        // Two identical monitors share a name; add the stable identity the
-        // Settings list also uses.
-        let target = controls.filter { $0.device.name == name }.count > 1
-            ? "\(name) (\(step.deviceID))"
-            : name
+        }
+        let target = Config.friendlyName(
+            for: step.deviceID,
+            productName: matched?.device.name,
+            cachedNames: cachedNames,
+            customNames: customNames)
         let choice = step.kind == .displayInput ? "an input" : "a channel"
         return "Choose \(choice) for \(target) in Settings, then switch to \(profile.system). Nothing was written."
     }
@@ -765,9 +836,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
     static func profileBlocker(
         _ profile: SwitchProfile,
         controls: [DeviceControl],
+        customNames: [String: String] = [:],
+        cachedNames: [String: String] = [:],
         present: (String) -> Void
     ) -> String? {
-        guard let message = unresolvedBlocker(profile, controls: controls) else { return nil }
+        guard let message = unresolvedBlocker(
+            profile, controls: controls, customNames: customNames, cachedNames: cachedNames) else {
+            return nil
+        }
         present(message)
         return message
     }
@@ -779,6 +855,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
         logitechs: [DeviceControl],
         blockers: [String],
         customNames: [String: String] = [:],
+        cachedNames: [String: String] = [:],
         target: AnyObject?
     ) -> NSMenuItem? {
         guard !monitors.isEmpty || !logitechs.isEmpty else { return nil }
@@ -786,24 +863,29 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
         let submenu = NSMenu()
         submenu.autoenablesItems = false
         let orderedMonitors = customNames.isEmpty ? monitors : monitors.sorted { left, right in
-            let leftName = Config.displayName(
-                for: left.device.id, productName: left.device.name, customNames: customNames)
-            let rightName = Config.displayName(
-                for: right.device.id, productName: right.device.name, customNames: customNames)
+            let leftName = Config.friendlyName(
+                for: left.device.id, productName: left.device.name,
+                cachedNames: cachedNames, customNames: customNames)
+            let rightName = Config.friendlyName(
+                for: right.device.id, productName: right.device.name,
+                cachedNames: cachedNames, customNames: customNames)
             if leftName != rightName { return leftName < rightName }
             return left.device.id < right.device.id
         }
         let orderedLogitechs = customNames.isEmpty ? logitechs : logitechs.sorted { left, right in
-            let leftName = Config.displayName(
-                for: left.device.id, productName: left.device.name, customNames: customNames)
-            let rightName = Config.displayName(
-                for: right.device.id, productName: right.device.name, customNames: customNames)
+            let leftName = Config.friendlyName(
+                for: left.device.id, productName: left.device.name,
+                cachedNames: cachedNames, customNames: customNames)
+            let rightName = Config.friendlyName(
+                for: right.device.id, productName: right.device.name,
+                cachedNames: cachedNames, customNames: customNames)
             if leftName != rightName { return leftName < rightName }
             return left.device.id < right.device.id
         }
         for control in orderedMonitors + orderedLogitechs {
             submenu.addItem(controlItem(
-                control, blockers: blockers, customNames: customNames, target: target))
+                control, blockers: blockers, customNames: customNames,
+                cachedNames: cachedNames, target: target))
         }
         item.submenu = submenu
         return item
@@ -813,10 +895,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
         _ control: DeviceControl,
         blockers: [String],
         customNames: [String: String] = [:],
+        cachedNames: [String: String] = [:],
         target: AnyObject?
     ) -> NSMenuItem {
-        let title = Config.displayName(
-            for: control.device.id, productName: control.device.name, customNames: customNames)
+        let title = Config.friendlyName(
+            for: control.device.id, productName: control.device.name,
+            cachedNames: cachedNames, customNames: customNames)
         let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
         let submenu = NSMenu()
         submenu.autoenablesItems = false
@@ -905,6 +989,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
     static func disconnectedHeaderItems(
         for entries: [(id: String, name: String, since: Date)],
         customNames: [String: String] = [:],
+        cachedNames: [String: String] = [:],
         timeZone: TimeZone = .current
     ) -> [NSMenuItem] {
         let formatter = DateFormatter()
@@ -912,8 +997,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
         formatter.timeZone = timeZone
         let font = NSFont.systemFont(ofSize: NSFont.menuFont(ofSize: 0).pointSize, weight: .semibold)
         return entries.map { entry in
-            let label = Config.displayName(
-                for: entry.id, productName: entry.name, customNames: customNames)
+            let label = Config.friendlyName(
+                for: entry.id,
+                productName: entry.name,
+                cachedNames: cachedNames,
+                customNames: customNames)
             let text = "⚠ Disconnected: \(label) (since \(formatter.string(from: entry.since)))"
             let item = NSMenuItem(title: text, action: nil, keyEquivalent: "")
             item.attributedTitle = NSAttributedString(

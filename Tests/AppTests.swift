@@ -719,9 +719,10 @@ private func testMenu(_ t: AppTestRunner) {
         SwitchProfile(system: "Windows", steps: [
             SwitchStep(deviceID: monitor1ID, kind: .displayInput, value: nil),
         ]),
-        controls: [displayControl(monitor1ID, "Monitor"), displayControl(monitor2ID, "Monitor")])
-    t.ok(sameName?.contains(monitor1ID) == true,
-         "a duplicate monitor name is disambiguated by its stable identity")
+        controls: [displayControl(monitor1ID, "Monitor"), displayControl(monitor2ID, "Monitor")],
+        customNames: [monitor1ID: "Monitor 1", monitor2ID: "Monitor 2"])
+    t.ok(sameName?.contains("Monitor 1 (Monitor)") == true && sameName?.contains("display:") == false,
+         "a duplicate monitor name is disambiguated by its configured label, never a raw key")
     let fake = HardwareFake(controls: [])
     _ = ProfileExecutor(hardware: fake).run(profile: unresolved)
     t.ok(fake.applied.isEmpty, "an unresolved profile writes nothing")
@@ -892,9 +893,15 @@ private func testMenu(_ t: AppTestRunner) {
             "a never-seen cold-start device falls back to its ID for display")
     t.equal(coldEngine.icon, .missing, "cold-start missing device sets the missing icon")
     let coldHeader = AppController.disconnectedHeaderItems(
+        for: coldEngine.confirmedMissingEntries,
+        cachedNames: ["usb:missing-cam": "Fixture Cam"],
+        timeZone: TimeZone(secondsFromGMT: 0)!)
+    t.equal(coldHeader.first?.title, "⚠ Disconnected: Fixture Cam (since 22:13)",
+            "cold-start missing device uses cached product name instead of raw key")
+    let uncachedColdHeader = AppController.disconnectedHeaderItems(
         for: coldEngine.confirmedMissingEntries, timeZone: TimeZone(secondsFromGMT: 0)!)
-    t.equal(coldHeader.first?.title, "⚠ Disconnected: usb:missing-cam (since 22:13)",
-            "cold-start missing device still populates the red dropdown header")
+    t.equal(uncachedColdHeader.first?.title, "⚠ Disconnected: USB Device (since 22:13)",
+            "cold-start missing device with no cache falls back to friendly type, never raw key")
     t.equal(coldEngine.statusText, "Monitoring",
             "statusText omits the duplicate grey Missing: summary row")
 
@@ -1032,6 +1039,99 @@ private func testMenu(_ t: AppTestRunner) {
     let hugeStep = SwitchStep(deviceID: "bluetooth:offline", kind: .logitechChannel, value: 999_999)
     t.equal(settingsStore.choices(for: hugeStep).count, 3,
             "offline channel picker stays bounded on out-of-range saved values")
+
+    // UI must NEVER display a raw stable key ^(bluetooth|usb|display|edid):
+    // even when devices are offline. Cached product names take priority over
+    // generic friendly fallbacks.
+    let offlineStore = SettingsStore(
+        profiles: [SwitchProfile(
+            system: "Windows",
+            steps: [
+                SwitchStep(deviceID: "display:OFFLINE1", kind: .displayInput, value: 27),
+                SwitchStep(deviceID: "bluetooth:aabbccddeeff", kind: .logitechChannel, value: 1),
+            ],
+            expectedDepartures: [
+                "usb:046d-094c-offline",
+                "edid:10AC0000",
+                "bluetooth:aabbccddeeff",
+                "display:OFFLINE1",
+            ])],
+        controls: [],
+        devices: [],
+        customNames: ["display:OFFLINE1": "Monitor 1"],
+        cachedNames: [
+            "bluetooth:aabbccddeeff": "MX Master 3",
+            "usb:046d-094c-offline": "Brio 100",
+            "display:OFFLINE1": "DELL S2725QC",
+        ])
+    let rawKeyPattern = try! NSRegularExpression(pattern: "^(bluetooth|usb|display|edid):", options: .caseInsensitive)
+    let renderedLabels = offlineStore.allDevices.map { offlineStore.displayName(for: $0) }
+        + (offlineStore.selectedProfile?.steps.map { offlineStore.displayName(for: $0.deviceID) } ?? [])
+    for label in renderedLabels {
+        let range = NSRange(label.startIndex..<label.endIndex, in: label)
+        t.ok(rawKeyPattern.firstMatch(in: label, range: range) == nil,
+             "rendered label '\(label)' never exposes a raw device key")
+    }
+    t.equal(offlineStore.displayName(for: "bluetooth:aabbccddeeff"), "MX Master 3",
+            "offline Logitech mouse uses cached product name")
+    t.equal(offlineStore.displayName(for: "usb:046d-094c-offline"), "Brio 100",
+            "offline USB webcam uses cached product name")
+    t.equal(offlineStore.displayName(for: "display:OFFLINE1"), "Monitor 1 (DELL S2725QC)",
+            "offline monitor combines custom label and cached product name")
+    t.equal(offlineStore.displayName(for: "edid:10AC0000"), "Display",
+            "uncached offline EDID key falls back to friendly Display label")
+    t.equal(Config.friendlyName(for: "usb:1234", productName: "USB Device",
+                                cachedNames: ["usb:1234": "Fixture Cam"]),
+            "Fixture Cam",
+            "a generic live placeholder never overrides a specific cached product name")
+
+    // Blocker messages and offline workflow reports also never expose raw keys.
+    let offlineBlocker = AppController.unresolvedBlocker(
+        SwitchProfile(system: "Windows", steps: [
+            SwitchStep(deviceID: "bluetooth:aabbccddeeff", kind: .logitechChannel, value: nil),
+        ]),
+        controls: [],
+        cachedNames: ["bluetooth:aabbccddeeff": "MX Master 3"])
+    t.ok(offlineBlocker?.contains("MX Master 3") == true
+            && offlineBlocker?.contains("bluetooth:") == false,
+         "unresolvedBlocker uses cached friendly name and never exposes raw key")
+    let offlineReport = ProfileExecutor(hardware: HardwareFake(controls: [])).run(
+        profile: SwitchProfile(system: "Windows", steps: [
+            SwitchStep(deviceID: "bluetooth:aabbccddeeff", kind: .logitechChannel, value: 1),
+        ]),
+        cachedNames: ["bluetooth:aabbccddeeff": "MX Master 3"])
+    t.ok(offlineReport.steps.first?.detail.contains("MX Master 3") == true
+            && offlineReport.steps.first?.detail.contains("bluetooth:") == false,
+         "offline preflight report uses cached friendly name and never exposes raw key")
+
+    // Apply-time error embedding a raw device ID is scrubbed to the friendly name.
+    struct RawIDApplyError: LocalizedError {
+        let id: String
+        var errorDescription: String? { "No connected HID++ device reports the stable ID \"\(id)\"." }
+    }
+    struct ApplyFailHardware: DeviceHardwareType {
+        let control: DeviceControl
+        func inventory() throws -> [DeskDevice] { [control.device] }
+        func controls() throws -> [DeviceControl] { [control] }
+        func apply(_ step: SwitchStep) throws { throw RawIDApplyError(id: step.deviceID) }
+    }
+    let applyFailControl = DeviceControl(
+        device: DeskDevice(id: "bluetooth:aabbccddeeff", name: "Bluetooth Device", category: .pointer),
+        kind: .logitechChannel,
+        choices: [DeviceChoice(value: 1, name: "Channel 1"), DeviceChoice(value: 2, name: "Channel 2")],
+        current: 2)
+    let applyFailReport = ProfileExecutor(hardware: ApplyFailHardware(control: applyFailControl)).run(
+        profile: SwitchProfile(system: "Windows", steps: [
+            SwitchStep(deviceID: "bluetooth:aabbccddeeff", kind: .logitechChannel, value: 1),
+        ]),
+        cachedNames: ["bluetooth:aabbccddeeff": "MX Master 3"])
+    let failedStep = applyFailReport.steps.last
+    t.ok(failedStep?.title.contains("MX Master 3") == true
+            && failedStep?.title.contains("bluetooth:") == false,
+         "apply-error report title uses cached friendly name over generic live placeholder")
+    t.ok(failedStep?.detail.contains("MX Master 3") == true
+            && failedStep?.detail.contains("bluetooth:") == false,
+         "apply-error report detail scrubs raw device ID to friendly name")
 
     // Force SwiftUI hosting layout offscreen and walk the NSWindow accessibility
     // tree to assert the macOS HIG sections exist and the legacy Save button is gone.
