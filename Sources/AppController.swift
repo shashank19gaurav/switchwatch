@@ -463,8 +463,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
         let profiles = config?.profiles ?? []
         let controls = cachedControls
         let devices = engine.map { Array($0.devices.values) } ?? []
+        let customNames = config?.deviceNames ?? [:]
         SettingsWindowController.show(
-            profiles: profiles, controls: controls, devices: devices
+            profiles: profiles, controls: controls, devices: devices, customNames: customNames
         ) { [weak self] saved in
             self?.saveProfiles(saved) ?? false
         }
@@ -481,7 +482,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
             return true
         } catch {
             configError = AppText.describe(error)
-            NSAlert(error: error).runModal()
             return false
         }
     }

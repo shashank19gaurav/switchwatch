@@ -1,392 +1,700 @@
 import AppKit
 import Foundation
+import SwiftUI
 
-/// The Settings window: create, edit and remove named switch profiles.
+/// Observable state backing the macOS HIG Settings window.
 ///
-/// A profile picker selects which saved profile is being edited. Steps are
-/// built only from detected supported controls, so a step can only name a
-/// device and value the hardware offered. Expected departures are picked
-/// from *all* known devices — including ones with no switch control, such
-/// as a keyboard or webcam on the same KVM — because a profile suppresses
-/// alerts only for the devices it is expected to take away from this Mac.
-/// A saved profile may still hold an unresolved step (`value == nil`),
-/// which keeps it disabled in the menu until edited. Changes are pushed
-/// back through the save handler.
-final class SettingsWindowController: NSObject {
+/// Profiles autosave on every valid change (no Save button). Steps always keep
+/// Logitech pointers sorted after display steps, and custom device labels from
+/// `config.json` (`Monitor 1 (DELL S2725QC)`) are applied consistently across
+/// the table, step pickers, and expected-departure checkboxes.
+final class SettingsStore: ObservableObject {
     typealias SaveHandler = ([SwitchProfile]) -> Bool
 
-    private static var shared: SettingsWindowController?
+    @Published var profiles: [SwitchProfile]
+    @Published var selectedProfileID: UUID? {
+        didSet {
+            if selectedProfileID != oldValue {
+                selectedStepIndex = nil
+                nameDraft = selectedProfile?.system ?? ""
+                saveError = nil
+            }
+        }
+    }
+    @Published var nameDraft: String = ""
+    @Published var selectedStepIndex: Int?
+    @Published var saveError: String?
 
-    private var window: NSWindow?
-    private var profilePopup: NSPopUpButton!
-    private var nameField: NSTextField!
-    private var stepsTable: NSTableView!
-    private var devicePopup: NSPopUpButton!
-    private var valuePopup: NSPopUpButton!
-    private var expectedStack: NSStackView!
-    private var expectedCheckboxes: [NSButton] = []
-
-    private var editingProfileID = UUID()
-    private var controls: [DeviceControl] = []
-    /// Every device that can be named an expected departure: detected
-    /// inventory unioned with control devices and any IDs the saved
-    /// profiles already reference.
-    private var allDevices: [DeskDevice] = []
-    private var profiles: [SwitchProfile] = []
-    private var stepsForEditing: [SwitchStep] = []
-    private var expectedForEditing: [String] = []
+    let controls: [DeviceControl]
+    let allDevices: [DeskDevice]
+    let customNames: [String: String]
     private var onSave: SaveHandler?
 
-    static func show(
+    init(
         profiles: [SwitchProfile],
         controls: [DeviceControl],
-        devices: [DeskDevice] = [],
-        onSave: @escaping SaveHandler
+        devices: [DeskDevice],
+        customNames: [String: String] = [:],
+        onSave: SaveHandler? = nil
     ) {
-        let controller = shared ?? SettingsWindowController()
-        shared = controller
-        controller.profiles = profiles
-        controller.controls = controls
-        controller.allDevices = Self.deviceUniverse(
-            inventory: devices, controls: controls, profiles: profiles)
-        controller.onSave = onSave
-        controller.ensureWindow()
-        controller.reloadProfilePicker(selectingFirst: true)
-        controller.window?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        let normalized = profiles.map { Self.normalized($0) }
+        self.profiles = normalized
+        self.selectedProfileID = normalized.first?.id
+        self.nameDraft = normalized.first?.system ?? ""
+        self.controls = controls
+        self.customNames = customNames
+        self.allDevices = Self.deviceUniverse(
+            inventory: devices, controls: controls, profiles: normalized, customNames: customNames)
+        self.onSave = onSave
     }
 
-    private static func deviceUniverse(
+    var selectedIndex: Int? {
+        guard let id = selectedProfileID else { return nil }
+        return profiles.firstIndex { $0.id == id }
+    }
+
+    var selectedProfile: SwitchProfile? {
+        selectedIndex.map { profiles[$0] }
+    }
+
+    /// Sort display steps before pointer steps while preserving relative order
+    /// within each group so mice always switch last.
+    static func orderedSteps(_ steps: [SwitchStep]) -> [SwitchStep] {
+        let displays = steps.filter { $0.kind != .logitechChannel }
+        let pointers = steps.filter { $0.kind == .logitechChannel }
+        return displays + pointers
+    }
+
+    private static func normalized(_ profile: SwitchProfile) -> SwitchProfile {
+        var copy = profile
+        copy.steps = orderedSteps(profile.steps)
+        return copy
+    }
+
+    static func deviceUniverse(
         inventory: [DeskDevice],
         controls: [DeviceControl],
-        profiles: [SwitchProfile]
+        profiles: [SwitchProfile],
+        customNames: [String: String] = [:]
     ) -> [DeskDevice] {
         var byID: [String: DeskDevice] = [:]
         for device in inventory { byID[device.id] = device }
         for control in controls where byID[control.device.id] == nil {
             byID[control.device.id] = control.device
         }
-        // IDs named only inside profiles still get a row, shown by ID.
         var referenced = Set<String>()
         for profile in profiles {
             referenced.formUnion(profile.expectedDepartures)
-            referenced.formUnion(profile.steps.map { $0.deviceID })
+            referenced.formUnion(profile.steps.map(\.deviceID))
         }
         for id in referenced where byID[id] == nil {
             byID[id] = DeskDevice(id: id, name: id, category: .usb)
         }
-        return byID.values.sorted { $0.name < $1.name }
+        return byID.values.sorted { left, right in
+            let leftName = Config.displayName(for: left.id, productName: left.name, customNames: customNames)
+            let rightName = Config.displayName(for: right.id, productName: right.name, customNames: customNames)
+            if leftName != rightName { return leftName < rightName }
+            return left.id < right.id
+        }
     }
 
-    private func ensureWindow() {
-        guard window == nil else { return }
-        let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 580, height: 560),
-            styleMask: [.titled, .closable, .resizable],
-            backing: .buffered,
-            defer: false)
-        win.title = "SwitchWatch Settings"
-        win.contentMinSize = NSSize(width: 480, height: 420)
-
-        let root = NSStackView()
-        root.orientation = .vertical
-        root.spacing = 10
-        root.edgeInsets = NSEdgeInsets(top: 14, left: 14, bottom: 14, right: 14)
-        win.contentView = root
-
-        let profileLabel = NSTextField(labelWithString: "Profile")
-        root.addArrangedSubview(profileLabel)
-
-        profilePopup = NSPopUpButton()
-        profilePopup.target = self
-        profilePopup.action = #selector(profileSelected(_:))
-        root.addArrangedSubview(profilePopup)
-
-        let nameLabel = NSTextField(labelWithString: "Profile name")
-        root.addArrangedSubview(nameLabel)
-
-        nameField = NSTextField()
-        nameField.placeholderString = "e.g. Windows"
-        root.addArrangedSubview(nameField)
-
-        let stepsLabel = NSTextField(labelWithString: "Steps (run in this order; pointers last)")
-        root.addArrangedSubview(stepsLabel)
-
-        stepsTable = NSTableView()
-        stepsTable.dataSource = self
-        stepsTable.delegate = self
-        stepsTable.rowHeight = 22
-        for (title, width) in [("Device", 220.0), ("Kind", 130.0), ("Value", 170.0)] {
-            let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(title))
-            column.title = title
-            column.width = width
-            stepsTable.addTableColumn(column)
-        }
-        stepsTable.target = self
-        stepsTable.doubleAction = #selector(removeStep(_:))
-        let scroll = NSScrollView()
-        scroll.documentView = stepsTable
-        scroll.hasVerticalScroller = true
-        scroll.borderType = .lineBorder
-        root.addArrangedSubview(scroll)
-        scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 110).isActive = true
-
-        let stepControls = NSStackView()
-        stepControls.orientation = .horizontal
-        stepControls.spacing = 8
-        devicePopup = NSPopUpButton()
-        devicePopup.target = self
-        devicePopup.action = #selector(deviceChanged(_:))
-        valuePopup = NSPopUpButton()
-        valuePopup.target = self
-        stepControls.addArrangedSubview(devicePopup)
-        stepControls.addArrangedSubview(valuePopup)
-
-        let addButton = NSButton(title: "Add Step", target: self, action: #selector(addStep(_:)))
-        stepControls.addArrangedSubview(addButton)
-        let removeButton = NSButton(title: "Remove Selected Step", target: self, action: #selector(removeStep(_:)))
-        stepControls.addArrangedSubview(removeButton)
-        root.addArrangedSubview(stepControls)
-
-        let expectedLabel = NSTextField(labelWithString:
-            "Expected departures (alerts suppressed for these during this profile)")
-        root.addArrangedSubview(expectedLabel)
-
-        expectedStack = NSStackView()
-        expectedStack.orientation = .vertical
-        expectedStack.spacing = 4
-        expectedStack.alignment = .leading
-        let expectedScroll = NSScrollView()
-        expectedScroll.documentView = expectedStack
-        expectedScroll.hasVerticalScroller = true
-        expectedScroll.borderType = .lineBorder
-        root.addArrangedSubview(expectedScroll)
-        expectedScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 80).isActive = true
-
-        let buttons = NSStackView()
-        buttons.orientation = .horizontal
-        buttons.spacing = 8
-        buttons.alignment = .trailing
-        let newButton = NSButton(title: "New Profile", target: self, action: #selector(newProfile(_:)))
-        buttons.addArrangedSubview(newButton)
-        let deleteButton = NSButton(title: "Delete Profile", target: self, action: #selector(deleteProfile(_:)))
-        buttons.addArrangedSubview(deleteButton)
-        let saveButton = NSButton(title: "Save Profiles", target: self, action: #selector(save(_:)))
-        saveButton.keyEquivalent = "\r"
-        buttons.addArrangedSubview(saveButton)
-        root.addArrangedSubview(buttons)
-
-        let hint = NSTextField(labelWithString:
-            "A profile with an unresolved step stays disabled in the menu. " +
-            "Expected departures may include devices with no switch control, such as a keyboard or webcam.")
-        hint.lineBreakMode = .byWordWrapping
-        hint.maximumNumberOfLines = 3
-        root.addArrangedSubview(hint)
-
-        window = win
+    func displayName(for deviceID: String) -> String {
+        let product = controls.first { $0.device.id == deviceID }?.device.name
+            ?? allDevices.first { $0.id == deviceID }?.name
+            ?? deviceID
+        return Config.displayName(for: deviceID, productName: product, customNames: customNames)
     }
 
-    // MARK: - Loading
-
-    private func reloadProfilePicker(selectingFirst: Bool) {
-        // Step device choices come from detected controls only.
-        devicePopup.removeAllItems()
-        for control in controls.sorted(by: { $0.device.name < $1.device.name }) {
-            devicePopup.addItem(withTitle: control.device.name)
-            devicePopup.lastItem?.representedObject = control.device.id
-        }
-        deviceChanged(devicePopup)
-
-        profilePopup.removeAllItems()
-        for profile in profiles {
-            profilePopup.addItem(withTitle: profile.system)
-            profilePopup.lastItem?.representedObject = profile.id
-        }
-        if selectingFirst, let first = profiles.first {
-            loadProfile(first)
-        } else {
-            loadBlank()
-        }
-        rebuildExpectedCheckboxes()
+    func displayName(for device: DeskDevice) -> String {
+        Config.displayName(for: device.id, productName: device.name, customNames: customNames)
     }
 
-    private func loadProfile(_ profile: SwitchProfile) {
-        editingProfileID = profile.id
-        nameField.stringValue = profile.system
-        stepsForEditing = profile.steps
-        expectedForEditing = profile.expectedDepartures
-        if let item = profilePopup.itemArray.first(where: {
-            ($0.representedObject as? UUID) == profile.id
-        }) {
-            profilePopup.select(item)
+    func actionLabel(for kind: DeviceControlKind) -> String {
+        switch kind {
+        case .displayInput: return "Input"
+        case .logitechChannel: return "Channel"
         }
-        stepsTable.reloadData()
-        rebuildExpectedCheckboxes()
     }
 
-    private func loadBlank() {
-        editingProfileID = UUID()
-        nameField.stringValue = ""
-        stepsForEditing = []
-        expectedForEditing = []
-        stepsTable.reloadData()
-        rebuildExpectedCheckboxes()
-    }
-
-    private func rebuildExpectedCheckboxes() {
-        for view in expectedStack.arrangedSubviews {
-            expectedStack.removeArrangedSubview(view)
-            view.removeFromSuperview()
+    func choices(for step: SwitchStep) -> [DeviceChoice] {
+        if let control = controls.first(where: { $0.device.id == step.deviceID && $0.kind == step.kind }) {
+            return control.choices
         }
-        expectedCheckboxes = allDevices.enumerated().map { index, device in
-            let button = NSButton(checkboxWithTitle: device.name, target: self, action: #selector(expectedToggled(_:)))
-            button.tag = index
-            button.state = expectedForEditing.contains(device.id) ? .on : .off
-            if let image = NSImage(systemSymbolName: device.category.symbol, accessibilityDescription: nil) {
-                button.image = image
+        switch step.kind {
+        case .displayInput:
+            return DeviceHardware.inputChoices(supported: [], current: step.value)
+        case .logitechChannel:
+            var values = [1, 2, 3]
+            if let value = step.value, (1...255).contains(value), !values.contains(value) {
+                values.append(value)
             }
-            return button
-        }
-        for button in expectedCheckboxes {
-            expectedStack.addArrangedSubview(button)
-        }
-        if expectedCheckboxes.isEmpty {
-            let label = NSTextField(labelWithString: "No devices detected yet.")
-            expectedStack.addArrangedSubview(label)
+            return values.map { DeviceChoice(value: $0, name: "Channel \($0)") }
         }
     }
 
-    @objc private func expectedToggled(_ sender: NSButton) {
-        guard allDevices.indices.contains(sender.tag) else { return }
-        let id = allDevices[sender.tag].id
-        if sender.state == .on {
-            if !expectedForEditing.contains(id) { expectedForEditing.append(id) }
+    var sortedControls: [DeviceControl] {
+        controls.sorted { left, right in
+            if left.kind != right.kind { return left.kind != .logitechChannel }
+            let leftName = displayName(for: left.device)
+            let rightName = displayName(for: right.device)
+            if leftName != rightName { return leftName < rightName }
+            return left.device.id < right.device.id
+        }
+    }
+
+    /// Controls not yet present in the selected profile's steps.
+    var addableControls: [DeviceControl] {
+        guard let profile = selectedProfile else { return sortedControls }
+        let existing = Set(profile.steps.map { "\($0.deviceID)|\($0.kind.rawValue)" })
+        return sortedControls.filter { !existing.contains("\($0.device.id)|\($0.kind.rawValue)") }
+    }
+
+    // MARK: - Mutations (autosaving)
+
+    func addProfile() {
+        let base = "New Profile"
+        var name = base
+        var n = 2
+        while profiles.contains(where: { $0.system == name }) {
+            name = "\(base) \(n)"
+            n += 1
+        }
+        let profile = SwitchProfile(system: name, steps: [], expectedDepartures: [])
+        profiles.append(profile)
+        selectedProfileID = profile.id
+        selectedStepIndex = nil
+        autosave()
+    }
+
+    func deleteSelectedProfile() {
+        guard let index = selectedIndex else { return }
+        profiles.remove(at: index)
+        if profiles.indices.contains(index) {
+            selectedProfileID = profiles[index].id
         } else {
-            expectedForEditing.removeAll { $0 == id }
+            selectedProfileID = profiles.last?.id
         }
+        selectedStepIndex = nil
+        autosave()
     }
 
-    @objc private func profileSelected(_ sender: NSPopUpButton) {
-        guard commitCurrent() else {
-            sender.select(sender.itemArray.first { ($0.representedObject as? UUID) == editingProfileID })
+    func updateSelectedName(_ newName: String) {
+        nameDraft = newName
+        guard let index = selectedIndex else { return }
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            saveError = "Enter a profile name to save."
             return
         }
-        guard let id = sender.selectedItem?.representedObject as? UUID,
-              let profile = profiles.first(where: { $0.id == id }) else {
-            loadBlank()
-            return
-        }
-        loadProfile(profile)
+        profiles[index].system = trimmed
+        autosave()
     }
 
-    @objc private func deviceChanged(_ sender: NSPopUpButton) {
-        guard let id = sender.selectedItem?.representedObject as? String,
-              let control = controls.first(where: { $0.device.id == id }) else { return }
-        valuePopup.removeAllItems()
-        for choice in control.choices {
-            valuePopup.addItem(withTitle: choice.name)
-            valuePopup.lastItem?.representedObject = choice.value
+    func addStep(control: DeviceControl, value: Int? = nil) {
+        guard let index = selectedIndex else { return }
+        let chosen = value ?? control.choices.first?.value
+        let step = SwitchStep(deviceID: control.device.id, kind: control.kind, value: chosen)
+        profiles[index].steps.removeAll { $0.deviceID == step.deviceID && $0.kind == step.kind }
+        profiles[index].steps.append(step)
+        profiles[index].steps = Self.orderedSteps(profiles[index].steps)
+        if control.kind == .logitechChannel,
+           !profiles[index].expectedDepartures.contains(control.device.id) {
+            profiles[index].expectedDepartures.append(control.device.id)
         }
-    }
-
-    @objc private func addStep(_ sender: NSButton) {
-        guard let deviceID = devicePopup.selectedItem?.representedObject as? String,
-              let control = controls.first(where: { $0.device.id == deviceID }),
-              let value = valuePopup.selectedItem?.representedObject as? Int else { return }
-        let step = SwitchStep(deviceID: deviceID, kind: control.kind, value: value)
-        // Choosing a device that is already a step resolves that step in
-        // place (this is how a staged unresolved step gets its value);
-        // appending would duplicate the target and fail validation.
-        if let index = stepsForEditing.firstIndex(where: {
-            $0.deviceID == deviceID && $0.kind == control.kind
+        if let newIdx = profiles[index].steps.firstIndex(where: {
+            $0.deviceID == step.deviceID && $0.kind == step.kind
         }) {
-            stepsForEditing[index] = step
+            selectedStepIndex = newIdx
+        }
+        autosave()
+    }
+
+    func updateStepTarget(at stepIndex: Int, value: Int) {
+        guard let index = selectedIndex, profiles[index].steps.indices.contains(stepIndex) else { return }
+        let old = profiles[index].steps[stepIndex]
+        profiles[index].steps[stepIndex] = SwitchStep(deviceID: old.deviceID, kind: old.kind, value: value)
+        autosave()
+    }
+
+    func removeSelectedStep() {
+        guard let index = selectedIndex,
+              let stepIdx = selectedStepIndex,
+              profiles[index].steps.indices.contains(stepIdx) else { return }
+        profiles[index].steps.remove(at: stepIdx)
+        if profiles[index].steps.isEmpty {
+            selectedStepIndex = nil
         } else {
-            stepsForEditing.append(step)
+            selectedStepIndex = min(stepIdx, profiles[index].steps.count - 1)
         }
-        // A switched pointer is expected to leave; pre-check it so the
-        // common case needs no extra click.
-        if control.device.category == .pointer && !expectedForEditing.contains(deviceID) {
-            expectedForEditing.append(deviceID)
-            rebuildExpectedCheckboxes()
-        }
-        stepsTable.reloadData()
+        autosave()
     }
 
-    @objc private func removeStep(_ sender: Any?) {
-        let row = stepsTable.selectedRow
-        guard stepsForEditing.indices.contains(row) else { return }
-        stepsForEditing.remove(at: row)
-        stepsTable.reloadData()
+    func canMoveSelectedStep(delta: Int) -> Bool {
+        guard let index = selectedIndex,
+              let stepIdx = selectedStepIndex else { return false }
+        let steps = profiles[index].steps
+        let target = stepIdx + delta
+        guard steps.indices.contains(stepIdx), steps.indices.contains(target) else { return false }
+        // Keep display steps and pointer steps in their respective groups so mice stay last.
+        return (steps[stepIdx].kind == .logitechChannel) == (steps[target].kind == .logitechChannel)
     }
 
-    @objc private func newProfile(_ sender: NSButton) {
-        guard commitCurrent() else { return }
-        loadBlank()
+    func moveSelectedStep(delta: Int) {
+        guard canMoveSelectedStep(delta: delta),
+              let index = selectedIndex,
+              let stepIdx = selectedStepIndex else { return }
+        let target = stepIdx + delta
+        profiles[index].steps.swapAt(stepIdx, target)
+        selectedStepIndex = target
+        autosave()
     }
 
-    @objc private func deleteProfile(_ sender: NSButton) {
-        let retained = profiles.filter { $0.id != editingProfileID }
-        guard retained.count != profiles.count, onSave?(retained) == true else { return }
-        profiles = retained
-        reloadProfilePicker(selectingFirst: true)
+    func isExpectedDeparture(_ deviceID: String) -> Bool {
+        selectedProfile?.expectedDepartures.contains(deviceID) == true
     }
 
-    @objc private func save(_ sender: NSButton) {
-        guard commitCurrent(), onSave?(profiles) == true else { return }
-        window?.close()
-    }
-
-    private func commitCurrent() -> Bool {
-        guard Self.storeDraft(id: editingProfileID, name: nameField.stringValue, steps: stepsForEditing,
-                              expectedDepartures: expectedForEditing, in: &profiles) else {
-            let alert = NSAlert()
-            alert.messageText = "Name this profile before saving or changing drafts."
-            alert.runModal()
-            window?.makeFirstResponder(nameField)
-            return false
-        }
-        return true
-    }
-
-    @discardableResult
-    static func storeDraft(id: UUID, name: String, steps: [SwitchStep], expectedDepartures: [String],
-                           in profiles: inout [SwitchProfile]) -> Bool {
-        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let existing = profiles.firstIndex { $0.id == id }
-        if name.isEmpty {
-            return existing == nil && steps.isEmpty && expectedDepartures.isEmpty
-        }
-        let profile = SwitchProfile(id: id, system: name, steps: steps, expectedDepartures: expectedDepartures)
-        if let index = existing {
-            profiles[index] = profile
+    func setExpectedDeparture(_ deviceID: String, included: Bool) {
+        guard let index = selectedIndex else { return }
+        if included {
+            if !profiles[index].expectedDepartures.contains(deviceID) {
+                profiles[index].expectedDepartures.append(deviceID)
+            }
         } else {
-            profiles.append(profile)
+            profiles[index].expectedDepartures.removeAll { $0 == deviceID }
         }
-        return true
+        autosave()
+    }
+
+    private func autosave() {
+        // Hold off saving while a profile's name is temporarily blank during editing.
+        guard profiles.allSatisfy({ !$0.system.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else {
+            saveError = "Enter a profile name to save."
+            return
+        }
+        saveError = nil
+        guard let onSave else { return }
+        if !onSave(profiles) {
+            saveError = "Could not save settings."
+        }
     }
 }
 
-extension SettingsWindowController: NSTableViewDataSource, NSTableViewDelegate {
-    func numberOfRows(in tableView: NSTableView) -> Int { stepsForEditing.count }
+// MARK: - SwiftUI Views (macOS HIG)
 
-    func tableView(_ tableView: NSTableView, objectValueFor tableColumn: NSTableColumn?, row: Int) -> Any? {
-        let step = stepsForEditing[row]
-        let control = controls.first {
-            $0.device.id == step.deviceID && $0.kind == step.kind
+private struct SettingsRootView: View {
+    @ObservedObject var store: SettingsStore
+
+    var body: some View {
+        NavigationSplitView(columnVisibility: .constant(.all)) {
+            sidebar
+                .navigationSplitViewColumnWidth(min: 170, ideal: 185, max: 210)
+        } detail: {
+            detailPane
         }
-        switch tableColumn?.identifier.rawValue {
-        case "Device":
-            return control?.device.name ?? step.deviceID
-        case "Kind":
-            return step.kind == .displayInput ? "Display input" : "Logitech channel"
-        case "Value":
-            guard let value = step.value else { return "Unresolved" }
-            return control?.choices.first(where: { $0.value == value })?.name
-                ?? (step.kind == .displayInput ? DeviceHardware.inputName(value) : nil)
-                ?? "Value \(value)"
-        default:
-            return nil
+        .navigationSplitViewStyle(.balanced)
+        .frame(width: 740, height: 520)
+    }
+
+    private var sidebar: some View {
+        VStack(spacing: 0) {
+            List(selection: $store.selectedProfileID) {
+                Section("Profiles") {
+                    ForEach(store.profiles) { profile in
+                        let title = profile.system.trimmingCharacters(in: .whitespacesAndNewlines)
+                        HStack(spacing: 6) {
+                            Image(systemName: "arrow.left.arrow.right")
+                                .foregroundStyle(.secondary)
+                                .font(.caption)
+                            Text(title.isEmpty ? "Untitled Profile" : title)
+                                .lineLimit(1)
+                            Spacer(minLength: 0)
+                            if profile.steps.contains(where: { $0.value == nil }) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(.orange)
+                                    .font(.caption)
+                            }
+                        }
+                        .tag(profile.id)
+                    }
+                }
+            }
+            .listStyle(.sidebar)
+            .scrollIndicators(.automatic)
+
+            Divider()
+
+            HStack(spacing: 2) {
+                Button(action: { store.addProfile() }) {
+                    Image(systemName: "plus")
+                        .frame(width: 24, height: 22)
+                }
+                .buttonStyle(.borderless)
+                .help("Add Profile")
+                .accessibilityLabel("Add Profile")
+
+                Button(action: { store.deleteSelectedProfile() }) {
+                    Image(systemName: "minus")
+                        .frame(width: 24, height: 22)
+                }
+                .buttonStyle(.borderless)
+                .disabled(store.selectedProfileID == nil)
+                .help("Remove Selected Profile")
+                .accessibilityLabel("Remove Selected Profile")
+
+                Spacer()
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
         }
+    }
+
+    @ViewBuilder
+    private var detailPane: some View {
+        if let profile = store.selectedProfile {
+            Form {
+                Section {
+                    TextField(
+                        "Profile name",
+                        text: Binding(
+                            get: { store.nameDraft },
+                            set: { store.updateSelectedName($0) }
+                        ),
+                        prompt: Text("e.g. Windows")
+                    )
+                    .labelsHidden()
+                    .frame(maxWidth: 260)
+                    .accessibilityLabel("Profile Name")
+
+                    if let error = store.saveError {
+                        Text(error)
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    }
+                } header: {
+                    Text(SettingsWindowController.sectionTitles[0])
+                        .accessibilityIdentifier("settings.section.name")
+                }
+
+                Section {
+                    StepsTableSection(store: store, steps: profile.steps)
+                } header: {
+                    Text(SettingsWindowController.sectionTitles[1])
+                        .accessibilityIdentifier("settings.section.steps")
+                } footer: {
+                    Text("Mice switch last so you keep control.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+
+                Section {
+                    if store.allDevices.isEmpty {
+                        Text("No devices detected yet.")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(store.allDevices, id: \.id) { device in
+                            Toggle(isOn: Binding(
+                                get: { store.isExpectedDeparture(device.id) },
+                                set: { store.setExpectedDeparture(device.id, included: $0) }
+                            )) {
+                                Label(store.displayName(for: device), systemImage: device.category.symbol)
+                            }
+                        }
+                    }
+                } header: {
+                    Text(SettingsWindowController.sectionTitles[2])
+                        .accessibilityIdentifier("settings.section.departures")
+                } footer: {
+                    Text("Alerts pause for these while you’re on the other computer, e.g. a keyboard or webcam on a USB switch.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .formStyle(.grouped)
+            .scrollIndicators(.automatic)
+        } else {
+            VStack(spacing: 10) {
+                Image(systemName: "arrow.left.arrow.right.circle")
+                    .font(.system(size: 32))
+                    .foregroundStyle(.secondary)
+                Text("No Profile Selected")
+                    .font(.headline)
+                Text("Click + in the sidebar to create a switch profile.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+}
+
+private struct StepsTableSection: View {
+    @ObservedObject var store: SettingsStore
+    let steps: [SwitchStep]
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // Header row
+            HStack(spacing: 10) {
+                Text("#")
+                    .frame(width: 22, alignment: .trailing)
+                Text("Device")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Text("Action")
+                    .frame(width: 68, alignment: .leading)
+                Text("Target")
+                    .frame(width: 145, alignment: .leading)
+            }
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(Color(nsColor: .quaternaryLabelColor).opacity(0.18))
+
+            Divider()
+
+            if steps.isEmpty {
+                Text("No steps yet. Click + below to add a monitor or mouse step.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 12)
+            } else {
+                ForEach(Array(steps.enumerated()), id: \.offset) { idx, step in
+                    stepRow(index: idx, step: step)
+                    if idx < steps.count - 1 {
+                        Divider().padding(.leading, 10)
+                    }
+                }
+            }
+
+            Divider()
+
+            // Attached +/- and reorder bar
+            HStack(spacing: 4) {
+                Menu {
+                    if store.addableControls.isEmpty {
+                        Text("All detected controls are already added")
+                    } else {
+                        ForEach(store.addableControls, id: \.device.id) { control in
+                            Button(store.displayName(for: control.device)) {
+                                store.addStep(control: control)
+                            }
+                        }
+                    }
+                } label: {
+                    Image(systemName: "plus")
+                        .frame(width: 22, height: 20)
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .disabled(store.addableControls.isEmpty)
+                .help("Add Step")
+                .accessibilityLabel("Add Step")
+
+                Button(action: { store.removeSelectedStep() }) {
+                    Image(systemName: "minus")
+                        .frame(width: 22, height: 20)
+                }
+                .buttonStyle(.borderless)
+                .disabled(store.selectedStepIndex == nil)
+                .help("Remove Selected Step")
+                .accessibilityLabel("Remove Selected Step")
+
+                Divider()
+                    .frame(height: 14)
+                    .padding(.horizontal, 4)
+
+                Button(action: { store.moveSelectedStep(delta: -1) }) {
+                    Image(systemName: "chevron.up")
+                        .frame(width: 22, height: 20)
+                }
+                .buttonStyle(.borderless)
+                .disabled(!store.canMoveSelectedStep(delta: -1))
+                .help("Move Step Up")
+                .accessibilityLabel("Move Step Up")
+
+                Button(action: { store.moveSelectedStep(delta: 1) }) {
+                    Image(systemName: "chevron.down")
+                        .frame(width: 22, height: 20)
+                }
+                .buttonStyle(.borderless)
+                .disabled(!store.canMoveSelectedStep(delta: 1))
+                .help("Move Step Down")
+                .accessibilityLabel("Move Step Down")
+
+                Spacer()
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 4)
+            .background(Color(nsColor: .quaternaryLabelColor).opacity(0.10))
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .stroke(Color(nsColor: .separatorColor), lineWidth: 1)
+        )
+    }
+
+    private func stepRow(index: Int, step: SwitchStep) -> some View {
+        let selected = store.selectedStepIndex == index
+        let choices = store.choices(for: step)
+        return HStack(spacing: 10) {
+            Text("\(index + 1)")
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+                .frame(width: 22, alignment: .trailing)
+
+            Text(store.displayName(for: step.deviceID))
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            Text(store.actionLabel(for: step.kind))
+                .foregroundStyle(.secondary)
+                .frame(width: 68, alignment: .leading)
+
+            HStack(spacing: 4) {
+                if step.value == nil {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .font(.caption)
+                        .help("Choose a target value so this profile can run.")
+                }
+                Picker("", selection: Binding<Int>(
+                    get: { step.value ?? -1 },
+                    set: { newValue in
+                        guard newValue >= 0 else { return }
+                        store.updateStepTarget(at: index, value: newValue)
+                    }
+                )) {
+                    if step.value == nil {
+                        Text(step.kind == .displayInput ? "Choose input…" : "Choose channel…")
+                            .tag(-1)
+                    }
+                    ForEach(choices, id: \.value) { choice in
+                        Text(choice.name).tag(choice.value)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .controlSize(.small)
+            }
+            .frame(width: 145, alignment: .leading)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(selected ? Color.accentColor.opacity(0.18) : Color.clear)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            store.selectedStepIndex = (selected ? nil : index)
+        }
+    }
+}
+
+// MARK: - Window Controller
+
+final class SettingsWindowController: NSObject {
+    typealias SaveHandler = ([SwitchProfile]) -> Bool
+
+    static let sectionTitles = [
+        "Name",
+        "Steps",
+        "Devices that leave with this profile",
+    ]
+
+    private static var shared: SettingsWindowController?
+    private var window: NSWindow?
+    private var store: SettingsStore?
+
+    static func show(
+        profiles: [SwitchProfile],
+        controls: [DeviceControl],
+        devices: [DeskDevice] = [],
+        customNames: [String: String] = [:],
+        onSave: @escaping SaveHandler
+    ) {
+        let controller = shared ?? SettingsWindowController()
+        shared = controller
+        let store = SettingsStore(
+            profiles: profiles,
+            controls: controls,
+            devices: devices,
+            customNames: customNames,
+            onSave: onSave)
+        controller.store = store
+        let win = controller.makeOrReuseWindow(store: store)
+        win.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    /// Test seam: builds the hosted NSWindow without showing or activating it.
+    static func makeWindow(
+        profiles: [SwitchProfile],
+        controls: [DeviceControl],
+        devices: [DeskDevice] = [],
+        customNames: [String: String] = [:],
+        onSave: SaveHandler? = nil
+    ) -> (window: NSWindow, store: SettingsStore) {
+        let store = SettingsStore(
+            profiles: profiles,
+            controls: controls,
+            devices: devices,
+            customNames: customNames,
+            onSave: onSave)
+        let controller = SettingsWindowController()
+        controller.store = store
+        let win = controller.makeOrReuseWindow(store: store)
+        return (win, store)
+    }
+
+    private func makeOrReuseWindow(store: SettingsStore) -> NSWindow {
+        let hosting = NSHostingController(rootView: SettingsRootView(store: store))
+        if let existing = window {
+            existing.contentViewController = hosting
+            return existing
+        }
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 740, height: 520),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false)
+        win.title = "SwitchWatch Settings"
+        win.collectionBehavior = [.fullScreenNone]
+        win.isReleasedWhenClosed = false
+        win.contentViewController = hosting
+        win.center()
+        window = win
+        return win
+    }
+
+    /// Commits a draft profile into `profiles`. Retained for profile draft validation tests.
+    static func storeDraft(
+        id: UUID,
+        name: String,
+        steps: [SwitchStep],
+        expectedDepartures expected: [String],
+        in profiles: inout [SwitchProfile]
+    ) -> Bool {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let existing = profiles.firstIndex(where: { $0.id == id }) {
+            guard !trimmed.isEmpty else { return false }
+            profiles[existing] = SwitchProfile(
+                id: id,
+                system: trimmed,
+                steps: SettingsStore.orderedSteps(steps),
+                expectedDepartures: expected)
+            return true
+        }
+        if trimmed.isEmpty {
+            return steps.isEmpty && expected.isEmpty
+        }
+        profiles.append(SwitchProfile(
+            id: id,
+            system: trimmed,
+            steps: SettingsStore.orderedSteps(steps),
+            expectedDepartures: expected))
+        return true
     }
 }

@@ -101,6 +101,7 @@ PLIST
     -framework IOBluetooth \
     -framework IOKit \
     -framework ServiceManagement \
+    -framework SwiftUI \
     -framework UserNotifications \
     -o "$BINARY"
 

@@ -939,6 +939,140 @@ private func testMenu(_ t: AppTestRunner) {
          "unwatched absent device is pruned after >60s")
     t.ok(pruneEngine.devices["usb:watched"] != nil,
          "watched absent device is retained as missing past 60s")
+
+    // HIG Settings window: NavigationSplitView + Form(.grouped) sections,
+    // autosave (no Save button), mice auto-sorted last, custom monitor labels,
+    // and fixed non-fullscreen window.
+    var savedSnapshots: [[SwitchProfile]] = []
+    let mouseStep = SwitchStep(deviceID: "bluetooth:fix-mx", kind: .logitechChannel, value: 1)
+    let mon2Step = SwitchStep(deviceID: "display:M2", kind: .displayInput, value: 27)
+    let mon1Step = SwitchStep(deviceID: "display:M1", kind: .displayInput, value: nil)
+    let initialProfile = SwitchProfile(
+        system: "Windows",
+        steps: [mouseStep, mon2Step, mon1Step],
+        expectedDepartures: ["usb:kb"])
+    let settingsControls = [
+        DeviceControl(
+            device: DeskDevice(id: "display:M1", name: "DELL S2725QC", category: .display),
+            kind: .displayInput,
+            choices: [DeviceChoice(value: 27, name: "USB-C"), DeviceChoice(value: 17, name: "HDMI 1")],
+            current: 27),
+        DeviceControl(
+            device: DeskDevice(id: "display:M2", name: "DELL S2725QC", category: .display),
+            kind: .displayInput,
+            choices: [DeviceChoice(value: 27, name: "USB-C"), DeviceChoice(value: 17, name: "HDMI 1")],
+            current: 17),
+        DeviceControl(
+            device: DeskDevice(id: "bluetooth:fix-mx", name: "MX Master 3", category: .pointer),
+            kind: .logitechChannel,
+            choices: [DeviceChoice(value: 1, name: "Channel 1"), DeviceChoice(value: 2, name: "Channel 2")],
+            current: 2),
+    ]
+    let settingsDevices = [
+        DeskDevice(id: "usb:kb", name: "Fixture Keyboard", category: .keyboard),
+        DeskDevice(id: "display:M1", name: "DELL S2725QC", category: .display),
+        DeskDevice(id: "display:M2", name: "DELL S2725QC", category: .display),
+        DeskDevice(id: "bluetooth:fix-mx", name: "MX Master 3", category: .pointer),
+    ]
+    let (settingsWindow, settingsStore) = SettingsWindowController.makeWindow(
+        profiles: [initialProfile],
+        controls: settingsControls,
+        devices: settingsDevices,
+        customNames: names,
+        onSave: { updated in
+            savedSnapshots.append(updated)
+            return true
+        })
+    t.equal(settingsWindow.title, "SwitchWatch Settings", "Settings window keeps its title")
+    t.ok(!settingsWindow.styleMask.contains(.resizable), "Settings window uses a fixed size")
+    t.ok(settingsWindow.collectionBehavior.contains(.fullScreenNone),
+         "Settings window disables full-screen")
+    t.equal(settingsStore.selectedProfile?.steps.map(\.kind),
+            [.displayInput, .displayInput, .logitechChannel],
+            "Settings auto-sorts mouse steps last")
+    t.equal(settingsStore.displayName(for: "display:M1"), "Monitor 1 (DELL S2725QC)",
+            "Settings labels Monitor 1 with its configured name")
+    t.equal(settingsStore.displayName(for: "display:M2"), "Monitor 2 (DELL S2725QC)",
+            "Settings labels Monitor 2 with its configured name")
+    t.equal(settingsStore.displayName(for: "bluetooth:fix-mx"), "MX Master 3",
+            "Settings resolves mouse product name even from inventory")
+
+    // Autosave triggers immediately on target edit and expected-departure toggle.
+    settingsStore.updateStepTarget(at: 1, value: 17)
+    t.equal(savedSnapshots.last?.first?.steps[1].value, 17,
+            "selecting a target autosaves the profile")
+    settingsStore.setExpectedDeparture("bluetooth:fix-mx", included: true)
+    t.ok(savedSnapshots.last?.first?.expectedDepartures.contains("bluetooth:fix-mx") == true,
+         "toggling an expected departure autosaves immediately")
+    settingsStore.selectedStepIndex = 1
+    t.ok(!settingsStore.canMoveSelectedStep(delta: 1),
+         "a display step cannot move below a mouse step")
+
+    // Blocker regressions: blank name stays in draft without blocking other
+    // profiles' autosave, switching profiles clears selectedStepIndex, adding a
+    // mouse step pre-checks expectedDepartures, and offline channel choices stay bounded.
+    settingsStore.addProfile()
+    let secondID = settingsStore.selectedProfileID
+    t.equal(settingsStore.selectedStepIndex, nil, "adding a profile clears step selection")
+    settingsStore.addStep(control: settingsControls[2]) // MX Master 3
+    t.ok(settingsStore.isExpectedDeparture("bluetooth:fix-mx"),
+         "adding a Logitech pointer step auto-checks it in expectedDepartures")
+    settingsStore.selectedStepIndex = 0
+    settingsStore.updateSelectedName("")
+    t.ok(settingsStore.saveError != nil, "blank name shows an inline save hint")
+    settingsStore.selectedProfileID = initialProfile.id
+    t.equal(settingsStore.selectedStepIndex, nil,
+            "switching profiles clears stale step selection")
+    let beforeCount = savedSnapshots.count
+    settingsStore.updateStepTarget(at: 0, value: 17)
+    t.equal(savedSnapshots.count, beforeCount + 1,
+            "a blank draft on another profile never blocks autosave on the selected profile")
+    t.ok(savedSnapshots.last?.contains { $0.id == secondID && !$0.system.isEmpty } == true,
+         "the other profile retains its last valid saved name")
+    let hugeStep = SwitchStep(deviceID: "bluetooth:offline", kind: .logitechChannel, value: 999_999)
+    t.equal(settingsStore.choices(for: hugeStep).count, 3,
+            "offline channel picker stays bounded on out-of-range saved values")
+
+    // Force SwiftUI hosting layout offscreen and walk the NSWindow accessibility
+    // tree to assert the macOS HIG sections exist and the legacy Save button is gone.
+    let app = NSApplication.shared
+    app.setActivationPolicy(.prohibited)
+    app.finishLaunching()
+    settingsWindow.setFrame(NSRect(x: -20000, y: -20000, width: 740, height: 520), display: true)
+    settingsWindow.orderBack(nil)
+    defer { settingsWindow.orderOut(nil) }
+    settingsWindow.layoutIfNeeded()
+    settingsWindow.contentView?.layoutSubtreeIfNeeded()
+    RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+    var axStrings: [String] = []
+    var visited = Set<ObjectIdentifier>()
+    func collectAX(_ element: Any) {
+        guard let obj = element as? NSObject, visited.insert(ObjectIdentifier(obj)).inserted else { return }
+        for sel in [
+            #selector(NSAccessibilityProtocol.accessibilityTitle),
+            #selector(NSAccessibilityProtocol.accessibilityLabel),
+            #selector(NSAccessibilityProtocol.accessibilityValue),
+        ] where obj.responds(to: sel) {
+            if let str = obj.perform(sel)?.takeUnretainedValue() as? String, !str.isEmpty {
+                axStrings.append(str)
+            }
+        }
+        let childSel = #selector(NSAccessibilityProtocol.accessibilityChildren)
+        if obj.responds(to: childSel),
+           let children = obj.perform(childSel)?.takeUnretainedValue() as? [Any] {
+            for child in children { collectAX(child) }
+        }
+        if let view = obj as? NSView {
+            for sub in view.subviews { collectAX(sub) }
+        }
+    }
+    collectAX(settingsWindow)
+    t.equal(SettingsWindowController.sectionTitles,
+            ["Name", "Steps", "Devices that leave with this profile"],
+            "Settings defines the three macOS HIG form sections")
+    t.ok(axStrings.contains("Windows"),
+         "hosted SwiftUI Settings window materializes the active profile in AX")
+    t.ok(!axStrings.contains("Save Profiles"), "Settings AX tree has no legacy Save button")
 }
 
 // MARK: - Suite entry point
