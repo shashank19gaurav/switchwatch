@@ -135,6 +135,8 @@ struct USBRecord: Equatable {
     var product: String?
     var serial: String?
     var locationID: Int?
+    /// `bDeviceClass`. A hub has no interface records of its own.
+    var deviceClass: Int? = nil
     var interfaceClasses: Set<Int> = []
     var interfaceProtocols: Set<Int> = []
 }
@@ -164,6 +166,10 @@ struct AudioRecord: Equatable {
 struct BluetoothRecord: Equatable {
     var address: String
     var name: String?
+    /// Major and minor classes from the class-of-device field. Phones are
+    /// Continuity noise; pointing peripherals are represented through HID.
+    var majorClass: Int? = nil
+    var minorClass: Int? = nil
 }
 
 struct RegistrySnapshot: Equatable {
@@ -385,6 +391,11 @@ struct DeviceHardware: DeviceHardwareType {
             } else {
                 category = .usb
             }
+            // Hubs and functionless HID interfaces are desk infrastructure,
+            // not peripherals; a named HID device is preserved.
+            if category == .usb && (isHub(usb) || isGenericHID(usb)) {
+                continue
+            }
             upsert(DeskDevice(
                 id: DeviceIdentifier.usb(
                     vendorID: usb.vendorID,
@@ -431,7 +442,9 @@ struct DeviceHardware: DeviceHardwareType {
         for (id, group) in hidGroups {
             let category: DeviceCategory
             if group.bluetooth {
-                category = group.pointer ? .pointer : (group.keyboard ? .keyboard : .bluetooth)
+                let pointer = group.pointer
+                    || isKnownPointerModel(vendorID: group.vendorID, productID: group.productID)
+                category = pointer ? .pointer : (group.keyboard ? .keyboard : .bluetooth)
             } else {
                 category = group.keyboard ? .keyboard : (group.pointer ? .pointer : .usb)
             }
@@ -443,8 +456,11 @@ struct DeviceHardware: DeviceHardwareType {
                 productID: group.productID))
         }
 
-        // CoreAudio devices that are not part of a USB composite.
+        // CoreAudio devices that are not part of a USB composite. Display
+        // audio (HDMI/DisplayPort) is a child of a display row, and virtual
+        // devices are software endpoints; neither is a desk peripheral.
         for (index, audio) in registry.audio.enumerated() where !foldedAudio.contains(index) {
+            guard !isNoiseAudio(audio) else { continue }
             let uid = audio.uid.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !uid.isEmpty, audio.inputChannels > 0 || audio.outputChannels > 0 else {
                 continue
@@ -459,13 +475,23 @@ struct DeviceHardware: DeviceHardwareType {
         // Connected Bluetooth devices with no HID or audio interface of their
         // own. An address already represented by a HID row keeps that row; an
         // audio UID that names the address keeps the audio row. Addresses are
-        // normalized, and an unparseable address is skipped.
+        // normalized, and an unparseable address is skipped. A pointing
+        // peripheral's alias or a phone never adds a row: HID owns the
+        // pointer's canonical identity, so a scan that precedes HID discovery
+        // cannot strand a duplicate row that the engine would retain as
+        // missing. Other peripherals keep their row until a HID DeviceAddress
+        // dedupes it.
+        let hidAddresses = Set(registry.hid.compactMap {
+            $0.deviceAddress.flatMap(DeviceIdentifier.bluetoothAddress)
+        })
         var bluetoothSeen = Set<String>()
         for record in registry.bluetooth {
             guard let address = DeviceIdentifier.bluetoothAddress(record.address),
+                  !isHIDAliasClass(record),
                   bluetoothSeen.insert(address).inserted else { continue }
             let id = "bluetooth:\(address)"
-            guard rows[id] == nil, !audioMentions(address: address, audio: registry.audio) else {
+            guard !hidAddresses.contains(address), rows[id] == nil,
+                  !audioMentions(address: address, audio: registry.audio) else {
                 continue
             }
             rows[id] = DeskDevice(
@@ -842,6 +868,40 @@ struct DeviceHardware: DeviceHardwareType {
         name.lowercased().filter { $0.isLetter || $0.isNumber }
     }
 
+    /// Display audio is a child of a display row; virtual and Continuity
+    /// endpoints are not desk peripherals.
+    static func isNoiseAudio(_ audio: AudioRecord) -> Bool {
+        let transport = audio.transport?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return transport == "displayport" || transport == "hdmi"
+            || transport == "virtual" || transport == "continuity"
+    }
+
+    static func isHub(_ usb: USBRecord) -> Bool {
+        usb.deviceClass == hubClass || usb.interfaceClasses.contains(hubClass)
+    }
+
+    /// A USB HID interface with no keyboard/pointer protocol and a generic
+    /// product name is a placeholder, not a peripheral.
+    static func isGenericHID(_ usb: USBRecord) -> Bool {
+        guard usb.interfaceClasses == Set([hidInterfaceClass]),
+              usb.interfaceProtocols.isEmpty else { return false }
+        switch productToken(usb.product ?? "") {
+        case "", "hiddevice", "usbdevice": return true
+        default: return false
+        }
+    }
+
+    static func isHIDAliasClass(_ record: BluetoothRecord) -> Bool {
+        if record.majorClass == Int(kBluetoothDeviceClassMajorPhone) { return true }
+        guard record.majorClass == Int(kBluetoothDeviceClassMajorPeripheral),
+              let minor = record.minorClass else { return false }
+        // Peripheral1 pointing/combo bits occupy bits 5..4 of the 6-bit minor class.
+        let subtype = minor & 0x30
+        return subtype == Int(kBluetoothDeviceClassMinorPeripheral1Pointing)
+            || subtype == Int(kBluetoothDeviceClassMinorPeripheral1Combo)
+    }
+
     /// Best effort: a CoreAudio UID for a Bluetooth device usually contains the
     /// device address, with separators. Filtering to hex digits matches either
     /// spelling; a mismatch only risks a duplicate inventory row.
@@ -879,6 +939,7 @@ struct DeviceHardware: DeviceHardwareType {
     private static let videoInterfaceClass = 0x0E
     private static let audioInterfaceClass = 0x01
     private static let hidInterfaceClass = 0x03
+    private static let hubClass = 0x09
 
     // MARK: - Live registry
 
@@ -903,7 +964,11 @@ struct DeviceHardware: DeviceHardwareType {
             guard let raw = device.addressString,
                   let address = DeviceIdentifier.bluetoothAddress(raw),
                   seen.insert(address).inserted else { continue }
-            records.append(BluetoothRecord(address: address, name: device.nameOrAddress))
+            records.append(BluetoothRecord(
+                address: address,
+                name: device.nameOrAddress,
+                majorClass: Int(device.deviceClassMajor),
+                minorClass: Int(device.deviceClassMinor)))
         }
         return records
     }
@@ -944,6 +1009,7 @@ struct DeviceHardware: DeviceHardwareType {
                 product: Peripherals.stringProperty(device, "USB Product Name"),
                 serial: Peripherals.stringProperty(device, "USB Serial Number"),
                 locationID: locationID,
+                deviceClass: Peripherals.intProperty(device, "bDeviceClass"),
                 interfaceClasses: locationID.flatMap { classesByLocation[$0] } ?? [],
                 interfaceProtocols: locationID.flatMap { protocolsByLocation[$0] } ?? []))
         }
@@ -1061,6 +1127,16 @@ struct DeviceHardware: DeviceHardwareType {
             return "Bluetooth"
         case kAudioDeviceTransportTypeBuiltIn:
             return "Built-in"
+        case kAudioDeviceTransportTypeDisplayPort:
+            return "DisplayPort"
+        case kAudioDeviceTransportTypeHDMI:
+            return "HDMI"
+        case kAudioDeviceTransportTypeVirtual:
+            return "Virtual"
+        case kAudioDeviceTransportTypeContinuityCaptureWired,
+             kAudioDeviceTransportTypeContinuityCaptureWireless,
+             0x6363_6170: // legacy 'ccap' Continuity Capture transport
+            return "Continuity"
         default:
             return nil
         }

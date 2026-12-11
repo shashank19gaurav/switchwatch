@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 
 private struct FakeError: Error, CustomStringConvertible {
@@ -269,11 +270,13 @@ private final class HardwareFake: DeviceHardwareType {
     var applyErrors: [String: Error] = [:]
     var controlsError: Error?
     var applied: [SwitchStep] = []
+    private(set) var controlsCalls = 0
 
     init(controls: [DeviceControl]) { self.controlsList = controls }
 
 
     func controls() throws -> [DeviceControl] {
+        controlsCalls += 1
         if let controlsError { throw controlsError }
         return controlsList
     }
@@ -659,6 +662,124 @@ private func testFirstProfile(_ t: AppTestRunner) throws {
     t.equal(config.profiles, edited.profiles, "invalid drafts leave saved profiles intact")
 }
 
+// MARK: - Menu tests
+
+private func testMenu(_ t: AppTestRunner) {
+    // A resolved profile is a real "Switch to <system>" action.
+    let ready = windowsProfile(monitor1Value: 18)
+    let readyItem = AppController.switchItem(
+        for: ready, blockers: [], controls: [], target: nil)
+    t.equal(readyItem.title, "Switch to Windows", "the top item reads Switch to <system>")
+    t.ok(readyItem.isEnabled, "a profile item is a real action")
+    t.equal(readyItem.action.map(NSStringFromSelector), "runProfile:",
+            "the item runs a profile")
+    t.equal(AppController.unresolvedBlocker(ready, controls: []), nil,
+            "a profile with every step resolved has no blocker")
+
+    // An unresolved step stays clickable so the click can present a concise
+    // blocker; the busy gate still disables it.
+    let unresolved = windowsProfile()
+    let controls = [displayControl(monitor1ID, "Monitor 1")]
+    let item = AppController.switchItem(
+        for: unresolved, blockers: [], controls: controls, target: nil)
+    t.ok(item.isEnabled, "an unresolved profile stays clickable to show its blocker")
+    var presented: [String] = []
+    let blocker = AppController.profileBlocker(unresolved, controls: controls) {
+        presented.append($0)
+    }
+    t.ok(blocker?.contains("Monitor 1") == true && blocker?.contains("Settings") == true,
+         "the blocker names the device and where to fix it")
+    t.ok(blocker?.contains("an input") == true, "the blocker names the missing input")
+    t.ok(blocker?.contains("displayInput") == false, "the blocker avoids raw kinds")
+    t.ok(blocker?.contains("Nothing was written") == true,
+         "the blocker says nothing was written")
+    t.equal(presented, [blocker ?? ""], "the click presents the blocker")
+    let sameName = AppController.unresolvedBlocker(
+        SwitchProfile(system: "Windows", steps: [
+            SwitchStep(deviceID: monitor1ID, kind: .displayInput, value: nil),
+        ]),
+        controls: [displayControl(monitor1ID, "Monitor"), displayControl(monitor2ID, "Monitor")])
+    t.ok(sameName?.contains(monitor1ID) == true,
+         "a duplicate monitor name is disambiguated by its stable identity")
+    let fake = HardwareFake(controls: [])
+    _ = ProfileExecutor(hardware: fake).run(profile: unresolved)
+    t.ok(fake.applied.isEmpty, "an unresolved profile writes nothing")
+
+    // The actual menu action stops at the blocker: one presentation, no
+    // control scan and no write, even with hardware wired behind the executor.
+    let fakeHardware = HardwareFake(controls: [])
+    presented = []
+    let controller = AppController(
+        config: Config(profiles: [unresolved]),
+        controls: controls,
+        executor: ProfileExecutor(hardware: fakeHardware),
+        presentBlocker: { presented.append($0) })
+    let clickItem = AppController.switchItem(
+        for: unresolved, blockers: [], controls: controls, target: controller)
+    _ = controller.perform(NSSelectorFromString("runProfile:"), with: clickItem)
+    t.equal(presented.count, 1, "the menu action presents exactly one blocker")
+    t.equal(fakeHardware.controlsCalls, 0, "the unresolved click scans no controls")
+    t.ok(fakeHardware.applied.isEmpty, "the unresolved click writes nothing")
+    let busyItem = AppController.switchItem(
+        for: unresolved, blockers: ["A command is already running"],
+        controls: controls, target: nil)
+    t.ok(!busyItem.isEnabled, "the busy gate still disables the switch item")
+
+    // Controls sit under one Monitors & Mice menu, monitors first.
+    let monitors = [
+        displayControl(monitor2ID, "Monitor 2", current: 17),
+        displayControl(monitor1ID, "Monitor 1"),
+    ]
+    let mice = [mouseControl()]
+    let controlsItem = AppController.controlsMenu(
+        monitors: monitors, logitechs: mice, blockers: [], target: nil)
+    t.equal(controlsItem?.title, "Monitors & Mice", "controls sit under Monitors & Mice")
+    t.equal(controlsItem?.submenu?.items.map(\.title) ?? [],
+            ["Monitor 2", "Monitor 1", "Mouse"],
+            "each monitor and pointer keeps its own submenu")
+    let usbc = controlsItem?.submenu?.items.first?.submenu?.items.first
+    t.equal(usbc?.title, "USB-C", "input choices are the submenu rows")
+    t.ok(usbc?.state == .off, "a non-current input is unchecked")
+    t.ok(controlsItem?.submenu?.items.first?.submenu?.items[1].state == .on,
+         "the current input is checked")
+    t.equal(usbc?.representedObject as? SwitchStep,
+            SwitchStep(deviceID: monitor2ID, kind: .displayInput, value: 27),
+            "a choice runs the exact control step")
+    t.equal(usbc?.action.map(NSStringFromSelector), "runStep:",
+            "a choice runs one step")
+    let blocked = AppController.controlsMenu(
+        monitors: monitors, logitechs: mice,
+        blockers: ["A command is already running"], target: nil)
+    t.ok(blocked?.submenu?.items.allSatisfy {
+        $0.submenu?.items.allSatisfy { !$0.isEnabled } == true
+    } == true, "the busy gate disables every choice")
+    t.equal(AppController.controlsMenu(
+        monitors: [], logitechs: [], blockers: [], target: nil), nil,
+        "no detected controls yields no menu")
+
+    let alreadyPrefixed = AppController.switchItem(
+        for: SwitchProfile(system: "Switch to Linux", steps: []),
+        blockers: [], controls: [], target: nil)
+    t.equal(alreadyPrefixed.title, "Switch to Linux",
+            "a system already prefixed with Switch to is not doubled")
+
+    // Notifications rows are clickable and open the app's Notifications pane.
+    let deniedItem = NSMenuItem()
+    controller.configureNotificationsItem(deniedItem, status: .denied)
+    t.ok(deniedItem.isEnabled, "Notifications Off row is clickable")
+    t.equal(deniedItem.action.map(NSStringFromSelector), "openNotificationSettings",
+            "Notifications Off opens System Settings")
+    let allowedItem = NSMenuItem()
+    controller.configureNotificationsItem(allowedItem, status: .authorized)
+    t.ok(allowedItem.isEnabled, "Notifications On row is also clickable")
+    t.equal(allowedItem.action.map(NSStringFromSelector), "openNotificationSettings",
+            "Notifications On opens System Settings")
+    let settings = AppController.notificationSettingsURL(bundleID: "example.fixture.app")
+    t.equal(settings?.absoluteString,
+            "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=example.fixture.app",
+            "the Notifications row targets the bundle's settings pane")
+}
+
 // MARK: - Suite entry point
 
 /// Returns 0 on success, or the number of failed checks. The headless test
@@ -672,6 +793,7 @@ func runAppTests() throws -> Int {
     testReporting(t)
     testMonitor(t)
     testGating(t)
+    testMenu(t)
     testHeadlessArguments(t)
     testAlertRegressions(t)
     return t.finish()

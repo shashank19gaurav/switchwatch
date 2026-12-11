@@ -149,6 +149,15 @@ func hidCategory(_ candidate: HIDCandidate) -> DeviceCategory {
     return .bluetooth
 }
 
+// The MX Master 3 exposes only a keyboard-shaped top-level collection over
+// BLE, so usage alone would report the pointer as a keyboard. Scoped to that
+// model; other keyboards from the same vendor keep their usage category.
+let knownPointerModels: Set<String> = ["046d-b023"]
+
+func isKnownPointerModel(vendorID: Int, productID: Int) -> Bool {
+    knownPointerModels.contains(String(format: "%04x-%04x", vendorID, productID))
+}
+
 // ---------------------------------------------------------------------------
 // Transport abstraction (real IOHID plus scripted fake for the tests)
 // ---------------------------------------------------------------------------
@@ -718,9 +727,11 @@ func probeHIDPPControls(_ backend: HIDBackend) -> [HIDPPProbe] {
     for id in groups.keys.sorted() {
         guard let candidate = groups[id]?.first else { continue }
         // A pointing device also exposes keyboard usages, so a pointer
-        // collection identifies the whole device as the pointer it is.
+        // collection identifies the whole device as the pointer it is. The
+        // known pointer models cover firmware that hides the pointer usage.
         let category: DeviceCategory
-        if groups[id]?.contains(where: { $0.usagePage == 0x01 && $0.usage == 0x02 }) == true {
+        if groups[id]?.contains(where: { $0.usagePage == 0x01 && $0.usage == 0x02 }) == true
+            || isKnownPointerModel(vendorID: candidate.vendorID, productID: candidate.productID) {
             category = .pointer
         } else {
             category = hidCategory(candidate)

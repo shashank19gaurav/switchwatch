@@ -13,6 +13,7 @@ private func usbRecord(
     name: String? = "Perixx Ergo Keyboard",
     serial: String? = nil,
     locationID: Int? = 10,
+    deviceClass: Int? = nil,
     classes: Set<Int> = [0x03],
     protocols: Set<Int> = []
 ) -> USBRecord {
@@ -22,6 +23,7 @@ private func usbRecord(
         product: name,
         serial: serial,
         locationID: locationID,
+        deviceClass: deviceClass,
         interfaceClasses: classes,
         interfaceProtocols: protocols)
 }
@@ -49,8 +51,15 @@ private func hidRecord(
         locationID: locationID)
 }
 
-private func bluetoothRecord(address: String, name: String? = nil) -> BluetoothRecord {
-    BluetoothRecord(address: address, name: name)
+private func bluetoothRecord(
+    address: String,
+    name: String? = nil,
+    majorClass: Int? = nil,
+    minorClass: Int? = nil
+) -> BluetoothRecord {
+    BluetoothRecord(
+        address: address, name: name,
+        majorClass: majorClass, minorClass: minorClass)
 }
 
 private func audioRecord(
@@ -106,6 +115,7 @@ func runHardwareTests() throws -> Int {
     var t = TestReporter()
     testIdentifierFormats(&t)
     testInventoryComposites(&t)
+    testInventoryNoise(&t)
     testDisplayMerging(&t)
     testDisplayInventory(&t)
     try testControls(&t)
@@ -486,6 +496,172 @@ private func testDisplayInventory(_ t: inout TestReporter) {
     t.ok(duplicate.contains { $0.id == "display:M1" }, "the first duplicate keeps the serial ID")
     t.ok(duplicate.contains { $0.id == "display-inventory:reg-2" },
          "the second duplicate is demoted to inventory-only")
+}
+
+// MARK: - Inventory noise and duplicates
+
+private final class HIDPPFixtureSession: HIDDeviceSession {
+    let reportID: UInt8 = 0x11
+    let featureIndex: UInt8 = 1
+    private let info: HostInfo
+    init(info: HostInfo) { self.info = info }
+    func hostInfo() throws -> HostInfo? { info }
+    func setCurrentHost(zeroBased: UInt8) -> SetHostResult { .sent }
+    func close() {}
+}
+
+private final class HIDPPFixtureBackend: HIDBackend {
+    private let candidate: HIDCandidate
+    init(_ candidate: HIDCandidate) { self.candidate = candidate }
+    func candidates() -> [HIDCandidate] { [candidate] }
+    func open(_ candidate: HIDCandidate) throws -> HIDDeviceSession? {
+        HIDPPFixtureSession(info: HostInfo(hosts: 3, currentZeroBased: 0))
+    }
+}
+
+private func testInventoryNoise(_ t: inout TestReporter) {
+    // Two physical displays: distinct EDID identities, one row each. Their
+    // DisplayPort/HDMI audio children fold into the display rows.
+    let displays = [
+        identity(serial: "FIX-A", name: "Fixture Display", fallback: "reg-a"),
+        identity(serial: "FIX-B", name: "Fixture Display", fallback: "reg-b"),
+    ]
+    let audio = RegistrySnapshot(audio: [
+        audioRecord(uid: "audio-fixture-dp", name: "Fixture Display",
+                    transport: "DisplayPort", output: 2),
+        audioRecord(uid: "audio-fixture-hdmi", name: "Fixture Display",
+                    transport: "HDMI", output: 2),
+        audioRecord(uid: "audio-fixture-speakers", name: "Fixture Speakers",
+                    transport: "Built-in", output: 2),
+        audioRecord(uid: "audio-fixture-virtual", name: "Fixture Virtual",
+                    transport: "Virtual", input: 2, output: 2),
+        audioRecord(uid: "audio-fixture-continuity", name: "Fixture Phone Mic",
+                    transport: "Continuity", input: 1),
+    ])
+    let displayRows = DeviceHardware.buildInventory(displays: displays, registry: audio)
+    t.equal(displayRows.filter { $0.category == .display }.count, 2,
+            "each EDID identity keeps exactly one display row")
+    t.ok(!displayRows.contains { $0.id == "audio:audio-fixture-dp" || $0.id == "audio:audio-fixture-hdmi" },
+         "display audio children do not add rows")
+    t.ok(displayRows.contains { $0.id == "audio:audio-fixture-speakers" },
+         "built-in speakers are preserved")
+    t.ok(!displayRows.contains { $0.id == "audio:audio-fixture-virtual" },
+         "virtual audio is hidden")
+    t.ok(!displayRows.contains { $0.id == "audio:audio-fixture-continuity" },
+         "Continuity audio is hidden")
+
+    // Hubs and functionless HID interfaces are hidden; real peripherals stay.
+    let noise = RegistrySnapshot(
+        usb: [
+            usbRecord(vendorID: 0x2222, productID: 0x0001, name: "USB2 Hub",
+                      locationID: 30, deviceClass: 9, classes: []),
+            usbRecord(vendorID: 0x3333, productID: 0x0002, name: "HID Device",
+                      locationID: 31, classes: [0x03]),
+            usbRecord(vendorID: 0x4444, productID: 0x0003, name: "Fixture Gamepad",
+                      serial: "FIX-GAME", locationID: 32, classes: [0x03]),
+            usbRecord(vendorID: 0x5555, productID: 0x0004, name: "Fixture Keyboard",
+                      locationID: 10, classes: [0x03], protocols: [1]),
+        ],
+        hid: [hidRecord(vendorID: 0x5555, productID: 0x0004, name: "Fixture Keyboard",
+                        locationID: 10)])
+    let noiseRows = DeviceHardware.buildInventory(displays: [], registry: noise)
+    t.ok(!noiseRows.contains { $0.id.hasPrefix("usb:2222-0001") }, "USB hubs are hidden")
+    t.ok(!noiseRows.contains { $0.id.hasPrefix("usb:3333-0002") },
+         "generic HID interfaces are hidden")
+    t.ok(noiseRows.contains { $0.id.hasPrefix("usb:4444-0003") && $0.category == .usb },
+         "a named HID peripheral is preserved")
+    t.ok(noiseRows.contains { $0.id == "usb:5555-0004-port:0000000a" && $0.category == .keyboard },
+         "the keyboard composite is preserved")
+
+    // One pointer row: the HID serial stays canonical, and the IOBluetooth
+    // alias address never becomes a second row. The phone is hidden.
+    let mouse = RegistrySnapshot(
+        hid: [hidRecord(
+            vendorID: 0x046D, productID: 0xB023, name: "Pointer Fixture",
+            transport: "Bluetooth Low Energy", usage: 6,
+            serial: "FIX-0001", deviceAddress: "11-22-33-44-55-66", locationID: nil)],
+        bluetooth: [
+            bluetoothRecord(address: "11:22:33:44:55:66", name: "Pointer Fixture"),
+            bluetoothRecord(address: "AA:BB:CC:DD:EE:FF", name: "Fixture Speaker", majorClass: 4),
+            bluetoothRecord(address: "66:55:44:33:22:11", name: "Fixture Phone", majorClass: 2),
+        ])
+    let mouseRows = DeviceHardware.buildInventory(displays: [], registry: mouse)
+    t.equal(mouseRows.count, 2, "the pointer and speaker are two rows; the phone is hidden")
+    t.ok(mouseRows.contains { $0.id == "bluetooth:fix-0001" && $0.category == .pointer },
+         "the pointer keeps its serial identity and reports itself as a pointer")
+    t.ok(!mouseRows.contains { $0.id == "bluetooth:112233445566" },
+         "the IOBluetooth DeviceAddress alias is not a second row")
+    t.ok(mouseRows.contains { $0.id == "bluetooth:aabbccddeeff" },
+         "a connected speaker is preserved")
+    t.ok(!mouseRows.contains { $0.id == "bluetooth:665544332211" },
+         "a Continuity phone is hidden")
+
+    // An alias-only scan that precedes HID discovery adds nothing for a
+    // pointing/combo peripheral (Peripheral1 bits 0x20/0x30), so the engine can
+    // never retain an alias row the HID sample later replaces. A gamepad
+    // (Peripheral2 value 0x02) keeps its row.
+    let aliasOnly = DeviceHardware.buildInventory(
+        displays: [],
+        registry: RegistrySnapshot(bluetooth: [
+            bluetoothRecord(address: "11:22:33:44:55:66", name: "Pointer Fixture",
+                            majorClass: 5, minorClass: 0x20),
+            bluetoothRecord(address: "33:44:55:66:77:88", name: "Combo Fixture",
+                            majorClass: 5, minorClass: 0x30),
+        ]))
+    t.ok(aliasOnly.isEmpty, "pointing and combo aliases alone add no row")
+    let gamepadOnly = DeviceHardware.buildInventory(
+        displays: [],
+        registry: RegistrySnapshot(bluetooth: [
+            bluetoothRecord(address: "22:33:44:55:66:77", name: "Fixture Gamepad",
+                            majorClass: 5, minorClass: 0x02),
+        ]))
+    t.equal(gamepadOnly.count, 1,
+            "a class-5 gamepad (minor 0x02) is preserved without HID")
+
+    // When both samples see the device, the verified HID DeviceAddress is the
+    // dedupe key for any class.
+    let gamepadHID = DeviceHardware.buildInventory(
+        displays: [],
+        registry: RegistrySnapshot(
+            hid: [hidRecord(
+                vendorID: 0x4444, productID: 0x0003, name: "Fixture Gamepad",
+                transport: "Bluetooth", usagePage: 0x01, usage: 0x05,
+                serial: "FIX-PAD", deviceAddress: "22-33-44-55-66-77", locationID: nil)],
+            bluetooth: [
+                bluetoothRecord(address: "22:33:44:55:66:77", name: "Fixture Gamepad",
+                                majorClass: 5, minorClass: 5),
+            ]))
+    t.equal(gamepadHID.count, 1,
+            "the HID DeviceAddress suppresses the peripheral's IOBluetooth alias")
+
+    // Control discovery shares the canonical serial identity and category.
+    let backend = HIDPPFixtureBackend(HIDCandidate(
+        index: 0, product: "Pointer Fixture", transport: "Bluetooth Low Energy",
+        vendorID: 0x046D, productID: 0xB023,
+        usagePage: 0x01, usage: 0x06,
+        serial: "FIX-0001", deviceAddress: "11-22-33-44-55-66", locationID: nil))
+    let probes = MouseHandoff.controls(backend: backend)
+    t.equal(probes.first?.deviceID, "bluetooth:fix-0001",
+            "the control uses the inventory's serial identity")
+    t.equal(probes.first?.category, .pointer,
+            "the hidden-usage pointer is a pointer in control discovery")
+
+    // Two same-model panels with distinct EDID numeric serials pair with
+    // their CoreGraphics rows even when the CG order is reversed.
+    let panels = [
+        identity(serial: "FIX-A", name: "Fixture Display", fallback: "reg-a",
+                 vendorID: 4268, productID: 4660, serialNumber: 11),
+        identity(serial: "FIX-B", name: "Fixture Display", fallback: "reg-b",
+                 vendorID: 4268, productID: 4660, serialNumber: 12),
+    ]
+    let cgPanels = [
+        identity(name: "Display 4268-4660", fallback: "cg-b",
+                 vendorID: 4268, productID: 4660, serialNumber: 12),
+        identity(name: "Display 4268-4660", fallback: "cg-a",
+                 vendorID: 4268, productID: 4660, serialNumber: 11),
+    ]
+    t.equal(DeviceHardware.mergeDisplays(ddc: panels, cg: cgPanels).count, 2,
+            "both same-model panels pair with their CG rows in either order")
 }
 
 // MARK: - Controls

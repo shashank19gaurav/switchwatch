@@ -1,10 +1,13 @@
 import AppKit
 import Foundation
+import os
 import ServiceManagement
 import UserNotifications
 
 final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotificationCenterDelegate {
-    private let statusItem: NSStatusItem
+    private static let notificationLog = Logger(
+        subsystem: "io.github.deskhandoff.DeskHandoff", category: "notifications")
+    private let statusItem: NSStatusItem?
     private let menu = NSMenu()
     private let hardwareQueue = DispatchQueue(label: "desk-handoff.commands")
     private let scanQueue = DispatchQueue(label: "desk-handoff.inventory")
@@ -33,6 +36,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
     private var notificationRefresh = NotificationSettingsRefresh()
     private weak var notificationsItem: NSMenuItem?
     private var loginError: String?
+    private var blockerPresenter: ((String) -> Void)?
 
     override init() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -41,10 +45,28 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
         super.init()
     }
 
+    /// Test seam: no status item or polling, synthetic config and controls,
+    /// and a presenter that records the blocker. The app uses `init()`.
+    init(
+        config: Config,
+        controls: [DeviceControl],
+        executor: ProfileExecutor,
+        presentBlocker: @escaping (String) -> Void
+    ) {
+        statusItem = nil
+        hardware = DeviceHardware(sources: .init())
+        self.executor = executor
+        blockerPresenter = presentBlocker
+        super.init()
+        self.config = config
+        cachedControls = controls
+        engine = MonitorEngine(timing: MonitorTiming(), start: Date())
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         menu.autoenablesItems = false
         menu.delegate = self
-        statusItem.menu = menu
+        statusItem?.menu = menu
         UNUserNotificationCenter.current().delegate = self
         loadConfig()
         refreshNotificationStatus(requestIfNeeded: true)
@@ -232,6 +254,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
         guard commandBlockers().isEmpty,
               let profileID = sender.representedObject as? String,
               let profile = config?.profiles.first(where: { $0.id.uuidString == profileID }) else { return }
+        // An unresolved step stays clickable so the click can name its
+        // blocker; it stops here, before any scan or write.
+        guard Self.profileBlocker(profile, controls: cachedControls, present: { [weak self] in
+            self?.showBlocker($0)
+        }) == nil else { return }
         busy = true
         lastReport = nil
         lastReportTitle = profile.system
@@ -273,6 +300,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
             return "\(control.device.name): \(choice.name)"
         }
         return step.deviceID
+    }
+
+    /// A click that cannot run names its blocker instead of doing nothing.
+    private func showBlocker(_ message: String) {
+        if let presenter = blockerPresenter {
+            presenter(message)
+            return
+        }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Cannot switch"
+        alert.informativeText = message
+        alert.runModal()
     }
 
     private func finish(
@@ -319,8 +359,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
                 }
                 self.engine?.notificationsAuthorized = deliverable
                 self.notificationStatus = settings.authorizationStatus
+                Self.notificationLog.notice(
+                    "Notification authorization status: \(settings.authorizationStatus.rawValue, privacy: .public)")
                 if let item = self.notificationsItem {
-                    self.configureNotificationsItem(item)
+                    self.configureNotificationsItem(item, status: settings.authorizationStatus)
                 }
                 if requestIfNeeded && settings.authorizationStatus == .notDetermined {
                     UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in
@@ -483,24 +525,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
     private func rebuildMenu() {
         menu.removeAllItems()
 
-        // 1. Profiles, first — before status and the last report.
+        // 1. Profiles, first — before status and the last report. Titles read
+        // "Switch to <system>"; an unresolved profile stays clickable so the
+        // click can name its blocker, while the command gate still disables
+        // it while busy or away.
         let blockers = commandBlockers()
         if let profiles = config?.profiles, configError == nil, !profiles.isEmpty {
             for profile in profiles {
-                let item = NSMenuItem(
-                    title: profile.system,
-                    action: #selector(runProfile(_:)),
-                    keyEquivalent: "")
-                item.target = self
-                item.representedObject = profile.id.uuidString
-                let unresolved = profile.steps.contains { $0.value == nil }
-                item.isEnabled = blockers.isEmpty && !unresolved
-                if unresolved {
-                    item.toolTip = "A step has no value chosen; set it in Settings."
-                } else if !blockers.isEmpty {
-                    item.toolTip = blockers.joined(separator: "; ")
-                }
-                menu.addItem(item)
+                menu.addItem(Self.switchItem(
+                    for: profile, blockers: blockers, controls: cachedControls, target: self))
             }
         } else if configError == nil {
             let item = NSMenuItem(title: "No profiles yet — open Settings", action: nil, keyEquivalent: "")
@@ -508,13 +541,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
             menu.addItem(item)
         }
 
-        // 2. Scannable controls immediately after profiles: monitors,
-        // then Logitech devices.
+        // 2. Every scannable control grouped under one "Monitors & Mice"
+        // menu, immediately below the switches.
+        menu.addItem(.separator())
         let monitors = cachedControls.filter { $0.kind == .displayInput }
         let logitechs = cachedControls.filter { $0.kind == .logitechChannel }
-        for control in monitors { addControlSubmenu(control, blockers: blockers) }
-        for control in logitechs { addControlSubmenu(control, blockers: blockers) }
-        if monitors.isEmpty && logitechs.isEmpty && configError == nil {
+        if let controls = Self.controlsMenu(
+            monitors: monitors, logitechs: logitechs, blockers: blockers, target: self) {
+            menu.addItem(controls)
+        } else if configError == nil {
             let item = NSMenuItem(title: "No switchable devices detected", action: nil, keyEquivalent: "")
             item.isEnabled = false
             menu.addItem(item)
@@ -631,7 +666,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
         }
 
         let notificationItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-        configureNotificationsItem(notificationItem)
+        configureNotificationsItem(notificationItem, status: notificationStatus)
         notificationsItem = notificationItem
         menu.addItem(notificationItem)
 
@@ -660,16 +695,97 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
         menu.addItem(quitItem)
     }
 
-    private func addControlSubmenu(_ control: DeviceControl, blockers: [String]) {
+    // MARK: - Menu item construction
+
+    /// The "Switch to <system>" item. The command gate disables it while a
+    /// command runs; an unresolved step does not, because the click must be
+    /// able to show the blocker.
+    static func switchItem(
+        for profile: SwitchProfile,
+        blockers: [String],
+        controls: [DeviceControl],
+        target: AnyObject?
+    ) -> NSMenuItem {
+        let title = profile.system.lowercased().hasPrefix("switch to ")
+            ? profile.system
+            : "Switch to \(profile.system)"
+        let item = NSMenuItem(
+            title: title,
+            action: #selector(AppController.runProfile(_:)),
+            keyEquivalent: "")
+        item.target = target
+        item.representedObject = profile.id.uuidString
+        item.isEnabled = blockers.isEmpty
+        item.toolTip = unresolvedBlocker(profile, controls: controls)
+            ?? (blockers.isEmpty ? nil : blockers.joined(separator: "; "))
+        return item
+    }
+
+    /// The concise reason a profile cannot run, or nil when every step has a
+    /// value. Clicking such a profile presents this and writes nothing.
+    static func unresolvedBlocker(
+        _ profile: SwitchProfile,
+        controls: [DeviceControl] = []
+    ) -> String? {
+        guard let step = profile.steps.first(where: { $0.value == nil }) else { return nil }
+        let name = controls.first {
+            $0.device.id == step.deviceID && $0.kind == step.kind
+        }?.device.name ?? step.deviceID
+        // Two identical monitors share a name; add the stable identity the
+        // Settings list also uses.
+        let target = controls.filter { $0.device.name == name }.count > 1
+            ? "\(name) (\(step.deviceID))"
+            : name
+        let choice = step.kind == .displayInput ? "an input" : "a channel"
+        return "Choose \(choice) for \(target) in Settings, then switch to \(profile.system). Nothing was written."
+    }
+
+    /// Presents the blocker when a step is unresolved. A non-nil result means
+    /// the click must stop before any scan or write.
+    @discardableResult
+    static func profileBlocker(
+        _ profile: SwitchProfile,
+        controls: [DeviceControl],
+        present: (String) -> Void
+    ) -> String? {
+        guard let message = unresolvedBlocker(profile, controls: controls) else { return nil }
+        present(message)
+        return message
+    }
+
+    /// Every detected monitor and Logitech control under one submenu. Nil
+    /// when no control was discovered.
+    static func controlsMenu(
+        monitors: [DeviceControl],
+        logitechs: [DeviceControl],
+        blockers: [String],
+        target: AnyObject?
+    ) -> NSMenuItem? {
+        guard !monitors.isEmpty || !logitechs.isEmpty else { return nil }
+        let item = NSMenuItem(title: "Monitors & Mice", action: nil, keyEquivalent: "")
+        let submenu = NSMenu()
+        submenu.autoenablesItems = false
+        for control in monitors + logitechs {
+            submenu.addItem(controlItem(control, blockers: blockers, target: target))
+        }
+        item.submenu = submenu
+        return item
+    }
+
+    static func controlItem(
+        _ control: DeviceControl,
+        blockers: [String],
+        target: AnyObject?
+    ) -> NSMenuItem {
         let item = NSMenuItem(title: control.device.name, action: nil, keyEquivalent: "")
         let submenu = NSMenu()
         submenu.autoenablesItems = false
         for choice in control.choices {
             let choiceItem = NSMenuItem(
                 title: choice.name,
-                action: #selector(runStep(_:)),
+                action: #selector(AppController.runStep(_:)),
                 keyEquivalent: "")
-            choiceItem.target = self
+            choiceItem.target = target
             choiceItem.representedObject = SwitchStep(
                 deviceID: control.device.id,
                 kind: control.kind,
@@ -682,25 +798,46 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
             submenu.addItem(choiceItem)
         }
         item.submenu = submenu
-        menu.addItem(item)
+        return item
     }
 
-    private func configureNotificationsItem(_ item: NSMenuItem) {
+    func configureNotificationsItem(_ item: NSMenuItem, status: UNAuthorizationStatus) {
         item.target = nil
         item.action = nil
-        item.isEnabled = notificationStatus == .notDetermined
-        switch notificationStatus {
+        item.isEnabled = false
+        item.toolTip = nil
+        switch status {
         case .authorized, .provisional, .ephemeral:
             item.title = "Notifications: On"
+            item.toolTip = "Open Notifications settings for Desk Handoff"
+            item.target = self
+            item.action = #selector(openNotificationSettings)
+            item.isEnabled = true
         case .denied:
-            item.title = "Notifications: Off (grant in System Settings)"
+            item.title = "Notifications: Off…"
+            item.toolTip = "Open Notifications settings for Desk Handoff"
+            item.target = self
+            item.action = #selector(openNotificationSettings)
+            item.isEnabled = true
         case .notDetermined:
             item.title = "Enable Notifications…"
             item.target = self
             item.action = #selector(enableNotifications)
+            item.isEnabled = true
         @unknown default:
             item.title = "Notifications: Unknown"
         }
+    }
+
+    /// The app-specific pane inside System Settings > Notifications.
+    static func notificationSettingsURL(bundleID: String?) -> URL? {
+        let id = bundleID ?? "io.github.deskhandoff.DeskHandoff"
+        return URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=\(id)")
+    }
+
+    @objc private func openNotificationSettings() {
+        guard let url = Self.notificationSettingsURL(bundleID: Bundle.main.bundleIdentifier) else { return }
+        NSWorkspace.shared.open(url)
     }
 
     private func statusLine() -> String {
@@ -719,7 +856,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
     // MARK: - Status icon
 
     private func refreshUI() {
-        guard let button = statusItem.button else { return }
+        guard let button = statusItem?.button else { return }
         let state: MonitorIcon
         if configError != nil {
             state = .scanError
