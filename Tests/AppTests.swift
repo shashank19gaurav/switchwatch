@@ -204,16 +204,37 @@ private func testConfig(_ t: AppTestRunner) throws {
 
     // Missing and malformed files.
     do {
-        _ = try ConfigLoader.load(from: URL(fileURLWithPath: "/nonexistent-desk-handoff/config.json"))
+        _ = try ConfigLoader.load(from: URL(fileURLWithPath: "/nonexistent-switchwatch/config.json"))
         t.ok(false, "missing config loaded")
     } catch {
         t.ok(AppText.describe(error).contains("No config"), "missing config explains the sample")
     }
 
     let directory = FileManager.default.temporaryDirectory
-        .appendingPathComponent("desk-handoff-app-\(UUID().uuidString)", isDirectory: true)
+        .appendingPathComponent("switchwatch-app-\(UUID().uuidString)", isDirectory: true)
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: directory) }
+
+    // Legacy config migration copies once when destination is absent and never
+    // overwrites an existing SwitchWatch config or removes the legacy file.
+    let legacyURL = directory.appendingPathComponent("Legacy/config.json")
+    let newURL = directory.appendingPathComponent("SwitchWatch/config.json")
+    try ConfigLoader.save(config, to: legacyURL)
+    let migrated = try ConfigLoader.migrateLegacyIfNeeded(from: legacyURL, to: newURL)
+    t.ok(migrated, "legacy config is copied when SwitchWatch config is absent")
+    t.ok(FileManager.default.fileExists(atPath: legacyURL.path), "legacy config is kept intact")
+    let migratedConfig = try ConfigLoader.load(from: newURL)
+    t.equal(migratedConfig.profiles, config.profiles, "migrated config preserves profiles")
+    t.equal(migratedConfig.alertPreferences, config.alertPreferences,
+            "migrated config preserves alert preferences")
+
+    let custom = Config(profiles: [], alertPreferences: ["usb:custom": false])
+    try ConfigLoader.save(custom, to: newURL)
+    let secondTry = try ConfigLoader.migrateLegacyIfNeeded(from: legacyURL, to: newURL)
+    t.ok(!secondTry, "existing SwitchWatch config is never overwritten by migration")
+    let preserved = try ConfigLoader.load(from: newURL)
+    t.equal(preserved.alertPreferences, ["usb:custom": false],
+            "existing SwitchWatch settings remain intact")
 
     let malformedURL = directory.appendingPathComponent("malformed.json")
     try Data("{".utf8).write(to: malformedURL)
@@ -253,9 +274,9 @@ private func testConfig(_ t: AppTestRunner) throws {
 
 /// The sample ships in Contents/Resources so `--run-tests` works when the
 /// bundle runs outside the checkout. Standalone swiftc builds fall back to the
-/// checkout or DESK_HANDOFF_ROOT.
+/// checkout or SWITCHWATCH_ROOT.
 private func sampleConfigJSON() throws -> String {
-    let root = ProcessInfo.processInfo.environment["DESK_HANDOFF_ROOT"]
+    let root = ProcessInfo.processInfo.environment["SWITCHWATCH_ROOT"]
         ?? FileManager.default.currentDirectoryPath
     let url = Bundle.main.url(forResource: "config.sample", withExtension: "json")
         ?? URL(fileURLWithPath: root).appendingPathComponent("config.sample.json")
@@ -602,7 +623,7 @@ private func testPendingBindings(_ t: AppTestRunner) throws {
                                              webcam: PeripheralID(vendorID: 17, productID: 18)))
     var collision = config
     collision.profiles[0].steps.append(SwitchStep(deviceID: mouse.id, kind: .logitechChannel, value: 2))
-    let url = FileManager.default.temporaryDirectory.appendingPathComponent("desk-handoff-\(UUID()).json")
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("switchwatch-\(UUID()).json")
     defer { try? FileManager.default.removeItem(at: url) }
     t.ok(!collision.bindPendingDevices(in: [mouse], controls: [channel]), "binding cannot duplicate a target")
     try ConfigLoader.save(collision, to: url)
@@ -636,7 +657,7 @@ private func testFirstProfile(_ t: AppTestRunner) throws {
     t.ok(SettingsWindowController.storeDraft(id: UUID(), name: "First profile", steps: [step],
                                              expectedDepartures: [], in: &config.profiles),
          "the blank editor can store its first named profile")
-    let url = FileManager.default.temporaryDirectory.appendingPathComponent("desk-handoff-\(UUID()).json")
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("switchwatch-\(UUID()).json")
     defer { try? FileManager.default.removeItem(at: url) }
     try ConfigLoader.save(config, to: url)
     let saved = try ConfigLoader.load(from: url)
@@ -778,6 +799,87 @@ private func testMenu(_ t: AppTestRunner) {
     t.equal(settings?.absoluteString,
             "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=example.fixture.app",
             "the Notifications row targets the bundle's settings pane")
+
+    // Style B alert presentation: normal -> B (non-template colored, no title) -> normal.
+    var loadedNames: [(String, Bool)] = []
+    let fakeLoader: (String, Bool, String) -> NSImage? = { name, isTemplate, desc in
+        loadedNames.append((name, isTemplate))
+        let img = NSImage(size: NSSize(width: 18, height: 18))
+        img.isTemplate = isTemplate
+        img.accessibilityDescription = desc
+        return img
+    }
+    let normalPres = AppController.statusBarPresentation(
+        state: .monitoring, missingCount: 0, configError: nil, iconLoader: fakeLoader)
+    t.ok(normalPres.isTemplate, "normal monitoring icon is a monochrome template")
+    t.equal(normalPres.title, "", "normal monitoring has no status bar title text")
+    t.equal(loadedNames.last?.0, "menu-normal", "normal monitoring loads the Eye Swap template")
+
+    let alertPres = AppController.statusBarPresentation(
+        state: .away, missingCount: 1, configError: nil, iconLoader: fakeLoader)
+    t.ok(!alertPres.isTemplate, "Style B alert icon is non-template (colored)")
+    t.equal(alertPres.image?.isTemplate, false, "Style B alert NSImage sets isTemplate=false")
+    t.equal(alertPres.title, "", "Style B never puts title text in the menu bar")
+    t.equal(loadedNames.last?.0, "menu-alert-colored", "Style B loads the colored Eye Swap alert icon")
+
+    let recoveredPres = AppController.statusBarPresentation(
+        state: .monitoring, missingCount: 0, configError: nil, iconLoader: fakeLoader)
+    t.ok(recoveredPres.isTemplate, "reconnect restores template monitoring icon")
+    t.equal(recoveredPres.title, "", "reconnect keeps status bar title empty")
+
+    if Bundle.main.bundleURL.pathExtension == "app" {
+        t.ok(Bundle.main.url(forResource: "AppIcon", withExtension: "icns") != nil,
+             "the app bundle ships AppIcon.icns")
+        t.ok(AppController.bundledIcon(named: "menu-normal", isTemplate: true, description: "test") != nil,
+             "the app bundle ships the refined Eye Swap normal glyph")
+        t.ok(AppController.bundledIcon(named: "menu-alert-colored", isTemplate: false, description: "test") != nil,
+             "the app bundle ships the colored Eye Swap alert glyph")
+    }
+
+    // Confirmed unsuppressed disconnects drive both red Style B icon and red
+    // dropdown header rows (even while away); suppressed departures do not;
+    // reconnect clears both.
+    let t0 = Date(timeIntervalSince1970: 1_700_000_000) // 2023-11-14 22:13:20 UTC
+    var watchEngine = MonitorEngine(timing: MonitorTiming(startupGrace: 0, absenceConfirm: 2), start: t0)
+    let kb = DeskDevice(id: "usb:kb", name: "Fixture Keyboard", category: .keyboard)
+    let cam = DeskDevice(id: "usb:cam", name: "Fixture Cam", category: .webcam)
+    _ = watchEngine.scanSucceeded([kb, cam], alerts: ["usb:kb": true, "usb:cam": true], at: t0)
+    _ = watchEngine.tick(at: t0.addingTimeInterval(1))
+    _ = watchEngine.beginSwitch(expectedDepartures: ["usb:kb"], at: t0.addingTimeInterval(1))
+    _ = watchEngine.switchSucceeded(at: t0.addingTimeInterval(2))
+    // Expected keyboard leaves (suppressed) while unrelated webcam also drops (unsuppressed).
+    let dropTime = t0.addingTimeInterval(3)
+    _ = watchEngine.scanSucceeded([], alerts: ["usb:kb": true, "usb:cam": true], at: dropTime)
+    let alertEffects = watchEngine.scanSucceeded([], alerts: ["usb:kb": true, "usb:cam": true], at: dropTime.addingTimeInterval(2))
+    t.ok(alertEffects.contains(.notifyMissing("usb:cam", "Fixture Cam")),
+         "unexpected webcam disconnect still notifies during handoff")
+    t.equal(watchEngine.confirmedMissingEntries.map(\.device.id), ["usb:cam"],
+            "only the unsuppressed webcam enters confirmedMissingEntries")
+    t.equal(watchEngine.confirmedMissingEntries.first?.since, dropTime,
+            "confirmedMissingEntries records the original absence timestamp")
+    let whileAwayPres = AppController.statusBarPresentation(
+        state: watchEngine.icon,
+        missingCount: watchEngine.confirmedMissingEntries.count,
+        configError: nil,
+        iconLoader: fakeLoader)
+    t.ok(!whileAwayPres.isTemplate && whileAwayPres.title.isEmpty,
+         "an unsuppressed disconnect shows the colored Style B icon even while awaiting/away")
+
+    let headerItems = AppController.disconnectedHeaderItems(
+        for: watchEngine.confirmedMissingEntries, timeZone: TimeZone(secondsFromGMT: 0)!)
+    t.equal(headerItems.count, 1, "one red header row is generated for the missing webcam")
+    t.equal(headerItems.first?.title, "⚠ Disconnected: Fixture Cam (since 22:13)",
+            "header row names the device and original disconnect HH:mm")
+    let headerColor = headerItems.first?.attributedTitle?.attribute(
+        .foregroundColor, at: 0, effectiveRange: nil) as? NSColor
+    t.equal(headerColor, NSColor.systemRed, "header row uses red foreground color")
+    t.equal(headerItems.first?.isEnabled, false, "header row is informational (disabled)")
+
+    // Reconnect clears confirmedMissingEntries and header items.
+    _ = watchEngine.scanSucceeded([cam], alerts: ["usb:kb": true, "usb:cam": true], at: dropTime.addingTimeInterval(4))
+    t.ok(watchEngine.confirmedMissingEntries.isEmpty, "reconnecting the webcam clears missing entries")
+    t.ok(AppController.disconnectedHeaderItems(for: watchEngine.confirmedMissingEntries).isEmpty,
+         "reconnecting clears the dropdown disconnect header")
 }
 
 // MARK: - Suite entry point

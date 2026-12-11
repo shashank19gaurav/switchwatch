@@ -950,7 +950,7 @@ private final class HardwareFakeRunner: ProcessRunning {
 }
 
 private func testServices(_ t: inout TestReporter) throws {
-    let executable = URL(fileURLWithPath: "/tmp/DeskHandoff")
+    let executable = URL(fileURLWithPath: "/tmp/SwitchWatch")
 
     let ddcRunner = HardwareFakeRunner()
     let ddc = DDCService(executable: executable, runner: ddcRunner)

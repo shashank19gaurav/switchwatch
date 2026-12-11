@@ -1,4 +1,4 @@
-// Desk Handoff DDC/CI transport for external displays on Apple Silicon.
+// SwitchWatch DDC/CI transport for external displays on Apple Silicon.
 //
 // IOAVService is private IOKit API. The symbols are resolved at runtime and
 // checked, so a missing entry point surfaces as a diagnostic instead of a
@@ -823,6 +823,8 @@ private func releaseIOAVService(_ service: UnsafeMutableRawPointer) {
 // Serializes a whole DDC exchange in-process and across the app and diagnostic
 // processes sharing the same user lock file.
 private enum ExchangeLock {
+    // Kept at the legacy path so SwitchWatch and any older Desk Handoff build
+    // serialize DDC I2C exchanges on the same lock file.
     static let path = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Caches/Desk Handoff DDC.lock").path
     static let processLock = NSLock()

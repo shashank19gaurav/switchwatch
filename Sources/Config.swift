@@ -201,13 +201,38 @@ enum ConfigIssue: Error, Equatable, CustomStringConvertible {
 }
 
 enum ConfigLoader {
-    static var defaultURL: URL {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+    private static var applicationSupportURL: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser
                 .appendingPathComponent("Library/Application Support", isDirectory: true)
-        return base
+    }
+
+    static var defaultURL: URL {
+        applicationSupportURL
+            .appendingPathComponent("SwitchWatch", isDirectory: true)
+            .appendingPathComponent("config.json")
+    }
+
+    static var legacyURL: URL {
+        applicationSupportURL
             .appendingPathComponent("Desk Handoff", isDirectory: true)
             .appendingPathComponent("config.json")
+    }
+
+    /// Copies a legacy Desk Handoff config into SwitchWatch's folder only when
+    /// no SwitchWatch config exists yet; never overwrites or removes the old file.
+    @discardableResult
+    static func migrateLegacyIfNeeded(
+        from legacy: URL = legacyURL,
+        to destination: URL = defaultURL
+    ) throws -> Bool {
+        let fm = FileManager.default
+        guard !fm.fileExists(atPath: destination.path),
+              fm.fileExists(atPath: legacy.path) else { return false }
+        try fm.createDirectory(
+            at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.copyItem(at: legacy, to: destination)
+        return true
     }
 
     static func load(from url: URL = defaultURL) throws -> Config {

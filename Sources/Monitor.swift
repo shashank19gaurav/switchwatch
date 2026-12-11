@@ -165,15 +165,25 @@ struct MonitorEngine {
     }
 
     /// Stable (confirmed) absences of alert-enabled devices that are not
-    /// suppressed by the current run, for the status line and icon.
-    var confirmedMissing: Set<String> {
-        var missing = Set<String>()
+    /// suppressed by the current run, for the status line, icon, and header.
+    var confirmedMissingEntries: [(device: DeskDevice, since: Date)] {
+        var entries: [(device: DeskDevice, since: Date)] = []
         for (id, since) in absentSince
         where now.timeIntervalSince(since) >= timing.absenceConfirm
             && alertsEnabled[id] == true && !isSuppressed(id) {
-            missing.insert(id)
+            guard let device = devices[id] else { continue }
+            entries.append((device: device, since: since))
         }
-        return missing
+        return entries.sorted { left, right in
+            let leftName = left.device.name.lowercased()
+            let rightName = right.device.name.lowercased()
+            if leftName != rightName { return leftName < rightName }
+            return left.device.id < right.device.id
+        }
+    }
+
+    var confirmedMissing: Set<String> {
+        Set(confirmedMissingEntries.map(\.device.id))
     }
 
     var icon: MonitorIcon {

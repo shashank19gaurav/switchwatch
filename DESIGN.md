@@ -1,6 +1,6 @@
-# Desk Handoff
+# SwitchWatch
 
-Desk Handoff is a native Apple silicon menu bar app for discovering desk hardware, switching supported devices, and noticing disconnects. The GitHub repository stays private until its existing personal metadata has been addressed with owner approval.
+SwitchWatch is a native Apple silicon menu bar app for discovering desk hardware, switching supported devices, and alerting when watched peripherals disconnect.
 
 ## Device model
 

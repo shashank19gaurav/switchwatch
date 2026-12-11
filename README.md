@@ -1,6 +1,6 @@
-# Desk Handoff
+# SwitchWatch
 
-A native macOS menu bar app for switching desk hardware and noticing when it disconnects.
+A native macOS menu bar app for switching monitor inputs and Logitech mouse channels between computers, and alerting when watched peripherals disconnect.
 
 ## Requirements
 
@@ -15,7 +15,7 @@ A native macOS menu bar app for switching desk hardware and noticing when it dis
 ./Tests/run-tests.sh
 ```
 
-Copy `build/Desk Handoff.app` to `/Applications` or `~/Applications` and open it from there. Allow notifications when prompted. Use **Start at Login** if you want it to open automatically. macOS may ask for approval in Login Items. The build is ad-hoc signed by default. To use an existing signing identity, pass `CODESIGN_IDENTITY="Your signing identity" ./build.sh`. An ad-hoc rebuild may require granting permissions again.
+Copy `build/SwitchWatch.app` to `/Applications` or `~/Applications` and open it from there. Allow notifications when prompted. Use **Start at Login** if you want it to open automatically. macOS may ask for approval in Login Items. The build is ad-hoc signed by default. To use an existing signing identity, pass `CODESIGN_IDENTITY="Your signing identity" ./build.sh`. An ad-hoc rebuild may require granting permissions again.
 
 ## Use
 
@@ -25,10 +25,10 @@ Copy `build/Desk Handoff.app` to `/Applications` or `~/Applications` and open it
 
 A profile checks that every target is present and controllable, then executes the steps with pointers last. A failed or unverified step stops the run. Expected departures stay quiet while the desk is away. Returning input devices rearm monitoring after a grace period. Use **Resume Monitoring** to return manually. To recover from an interrupted switch, use the display’s physical input control or the pointer’s channel button.
 
-Preferences live at `~/Library/Application Support/Desk Handoff/config.json`. [The sample config](config.sample.json) uses synthetic IDs. With hardware awake, run the diagnostic to see device IDs and supported controls:
+Preferences live at `~/Library/Application Support/SwitchWatch/config.json`. [The sample config](config.sample.json) uses synthetic IDs. With hardware awake, run the diagnostic to see device IDs and supported controls:
 
 ```sh
-"build/Desk Handoff.app/Contents/MacOS/DeskHandoff" --diag
+"build/SwitchWatch.app/Contents/MacOS/SwitchWatch" --diag
 ```
 
 ## Contributing

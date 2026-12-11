@@ -6,13 +6,13 @@ import UserNotifications
 
 final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotificationCenterDelegate {
     private static let notificationLog = Logger(
-        subsystem: "io.github.deskhandoff.DeskHandoff", category: "notifications")
+        subsystem: "io.github.switchwatch.SwitchWatch", category: "notifications")
     private let statusItem: NSStatusItem?
     private let menu = NSMenu()
-    private let hardwareQueue = DispatchQueue(label: "desk-handoff.commands")
-    private let scanQueue = DispatchQueue(label: "desk-handoff.inventory")
-    private let controlsQueue = DispatchQueue(label: "desk-handoff.controls")
-    private let displayQueue = DispatchQueue(label: "desk-handoff.displays")
+    private let hardwareQueue = DispatchQueue(label: "switchwatch.commands")
+    private let scanQueue = DispatchQueue(label: "switchwatch.inventory")
+    private let controlsQueue = DispatchQueue(label: "switchwatch.controls")
+    private let displayQueue = DispatchQueue(label: "switchwatch.displays")
     private let hardware: DeviceHardware
     private let executor: ProfileExecutor
 
@@ -101,6 +101,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
         scanInFlight = false
         controlsInFlight = false
         do {
+            _ = try? ConfigLoader.migrateLegacyIfNeeded()
             let loaded = try ConfigLoader.load()
             config = loaded
             configError = nil
@@ -525,6 +526,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
     private func rebuildMenu() {
         menu.removeAllItems()
 
+        if let missing = engine?.confirmedMissingEntries, !missing.isEmpty {
+            for item in Self.disconnectedHeaderItems(for: missing) {
+                menu.addItem(item)
+            }
+            menu.addItem(.separator())
+        }
+
         // 1. Profiles, first — before status and the last report. Titles read
         // "Switch to <system>"; an unresolved profile stays clickable so the
         // click can name its blocker, while the command gate still disables
@@ -688,7 +696,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
         menu.addItem(.separator())
 
         let quitItem = NSMenuItem(
-            title: "Quit Desk Handoff",
+            title: "Quit SwitchWatch",
             action: #selector(quit),
             keyEquivalent: "q")
         quitItem.target = self
@@ -809,13 +817,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
         switch status {
         case .authorized, .provisional, .ephemeral:
             item.title = "Notifications: On"
-            item.toolTip = "Open Notifications settings for Desk Handoff"
+            item.toolTip = "Open Notifications settings for SwitchWatch"
             item.target = self
             item.action = #selector(openNotificationSettings)
             item.isEnabled = true
         case .denied:
             item.title = "Notifications: Off…"
-            item.toolTip = "Open Notifications settings for Desk Handoff"
+            item.toolTip = "Open Notifications settings for SwitchWatch"
             item.target = self
             item.action = #selector(openNotificationSettings)
             item.isEnabled = true
@@ -831,7 +839,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
 
     /// The app-specific pane inside System Settings > Notifications.
     static func notificationSettingsURL(bundleID: String?) -> URL? {
-        let id = bundleID ?? "io.github.deskhandoff.DeskHandoff"
+        let id = bundleID ?? "io.github.switchwatch.SwitchWatch"
         return URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=\(id)")
     }
 
@@ -853,46 +861,124 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
         return text
     }
 
-    // MARK: - Status icon
+    // MARK: - Status icon and alert header
 
-    private func refreshUI() {
-        guard let button = statusItem?.button else { return }
-        let state: MonitorIcon
-        if configError != nil {
-            state = .scanError
-        } else {
-            state = engine?.icon ?? .starting
+    struct StatusBarPresentation {
+        let image: NSImage?
+        let isTemplate: Bool
+        let title: String
+        let description: String
+    }
+
+    static func disconnectedHeaderItems(
+        for entries: [(device: DeskDevice, since: Date)],
+        timeZone: TimeZone = .current
+    ) -> [NSMenuItem] {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm"
+        formatter.timeZone = timeZone
+        let font = NSFont.systemFont(ofSize: NSFont.menuFont(ofSize: 0).pointSize, weight: .semibold)
+        return entries.map { entry in
+            let text = "⚠ Disconnected: \(entry.device.name) (since \(formatter.string(from: entry.since)))"
+            let item = NSMenuItem(title: text, action: nil, keyEquivalent: "")
+            item.attributedTitle = NSAttributedString(
+                string: text,
+                attributes: [
+                    .foregroundColor: NSColor.systemRed,
+                    .font: font,
+                ])
+            item.isEnabled = false
+            return item
+        }
+    }
+
+    static func bundledIcon(named baseName: String, isTemplate: Bool, description: String) -> NSImage? {
+        guard let dir = Bundle.main.resourceURL?.appendingPathComponent("Icons") else { return nil }
+        let url1x = dir.appendingPathComponent("\(baseName)-18.png")
+        let url2x = dir.appendingPathComponent("\(baseName)-18@2x.png")
+        let image = NSImage(size: NSSize(width: 18, height: 18))
+        var loaded = false
+        for url in [url2x, url1x] {
+            if let rep = NSImageRep(contentsOf: url) {
+                rep.size = NSSize(width: 18, height: 18)
+                image.addRepresentation(rep)
+                loaded = true
+            }
+        }
+        guard loaded else { return nil }
+        image.isTemplate = isTemplate
+        image.accessibilityDescription = description
+        return image
+    }
+
+    /// Style B: colored red Eye Swap + '!' badge (`isTemplate = false`, no title)
+    /// whenever any watched, unsuppressed device is confirmed missing; monochrome
+    /// template Eye Swap (`isTemplate = true`) while monitoring normally.
+    static func statusBarPresentation(
+        state: MonitorIcon,
+        missingCount: Int,
+        configError: String?,
+        iconLoader: (String, Bool, String) -> NSImage? = bundledIcon
+    ) -> StatusBarPresentation {
+        if missingCount > 0 {
+            let desc = "SwitchWatch: device missing"
+            let image = iconLoader("menu-alert-colored", false, desc)
+                ?? NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: desc)
+            image?.isTemplate = false
+            return StatusBarPresentation(image: image, isTemplate: false, title: "", description: desc)
+        }
+        if state == .monitoring,
+           let icon = iconLoader("menu-normal", true, "SwitchWatch monitoring") {
+            return StatusBarPresentation(
+                image: icon, isTemplate: true, title: "", description: "SwitchWatch monitoring")
         }
         let symbol: String
         let description: String
         switch state {
         case .starting:
             symbol = "hourglass"
-            description = "Desk Handoff starting"
+            description = "SwitchWatch starting"
         case .monitoring:
             symbol = "display"
-            description = "Desk Handoff monitoring"
+            description = "SwitchWatch monitoring"
         case .missing:
             symbol = "exclamationmark.triangle.fill"
-            description = "Desk Handoff: device missing"
+            description = "SwitchWatch: device missing"
         case .switching:
             symbol = "arrow.left.arrow.right"
-            description = "Desk Handoff: switching"
+            description = "SwitchWatch: switching"
         case .awaiting:
             symbol = "arrow.right.circle"
-            description = "Desk Handoff: awaiting departure"
+            description = "SwitchWatch: awaiting departure"
         case .away:
             symbol = "moon.fill"
-            description = "Desk Handoff: away"
+            description = "SwitchWatch: away"
         case .scanError:
             symbol = "exclamationmark.circle"
             description = configError != nil
-                ? "Desk Handoff: configuration error"
-                : "Desk Handoff: scan failed"
+                ? "SwitchWatch: configuration error"
+                : "SwitchWatch: scan failed"
         }
         let image = NSImage(systemSymbolName: symbol, accessibilityDescription: description)
         image?.isTemplate = true
-        button.image = image
-        button.toolTip = description
+        return StatusBarPresentation(image: image, isTemplate: true, title: "", description: description)
+    }
+
+    private func refreshUI() {
+        guard let button = statusItem?.button else { return }
+        let missingCount = engine?.confirmedMissingEntries.count ?? 0
+        let state: MonitorIcon
+        if configError != nil {
+            state = .scanError
+        } else {
+            state = engine?.icon ?? .starting
+        }
+        let presentation = Self.statusBarPresentation(
+            state: state, missingCount: missingCount, configError: configError)
+        button.image = presentation.image
+        button.image?.isTemplate = presentation.isTemplate
+        button.imagePosition = .imageOnly
+        button.title = presentation.title
+        button.toolTip = presentation.description
     }
 }

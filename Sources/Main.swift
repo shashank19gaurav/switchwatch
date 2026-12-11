@@ -1,7 +1,7 @@
 import AppKit
 
 @main
-enum DeskHandoffMain {
+enum SwitchWatchMain {
     static func main() {
         let arguments = Array(CommandLine.arguments.dropFirst())
         if let exitCode = Headless.run(arguments) {

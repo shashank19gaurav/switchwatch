@@ -85,7 +85,7 @@ final class SettingsWindowController: NSObject {
             styleMask: [.titled, .closable, .resizable],
             backing: .buffered,
             defer: false)
-        win.title = "Desk Handoff Settings"
+        win.title = "SwitchWatch Settings"
         win.contentMinSize = NSSize(width: 480, height: 420)
 
         let root = NSStackView()

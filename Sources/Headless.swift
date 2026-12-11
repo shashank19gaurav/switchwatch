@@ -11,7 +11,7 @@ enum Headless {
             print(usage)
             return 0
         case "--version":
-            print("Desk Handoff 1.0.0")
+            print("SwitchWatch 1.0.0")
             return 0
         case "--diag": return runDiagnostics()
         case "--run-tests": return runTests()
@@ -27,7 +27,7 @@ enum Headless {
         }
     }
 
-    private static let usage = "usage: DeskHandoff [--diag | --run-tests | --help | --version]"
+    private static let usage = "usage: SwitchWatch [--diag | --run-tests | --help | --version]"
 
     private static func usageError() -> Int32 {
         FileHandle.standardError.write(Data((usage + "\n").utf8))
