@@ -40,6 +40,7 @@ enum Headless {
             ("HID++", runMouseTests),
             ("Hardware", runHardwareTests),
             ("App", runAppTests),
+            ("AudioVolume", runAudioVolumeTests),
         ]
         var failed = false
         for (name, suite) in suites {

@@ -65,6 +65,44 @@ struct DDCService {
         }
     }
 
+    /// Reads VCP 0x62 volume. Any failure to confirm is `.unverified`.
+    func readVolume(serial: String) throws -> DisplayVolume {
+        try volume(["--hardware-ddc-volume-get", serial])
+    }
+
+    /// Sets VCP 0x62 volume. A sent-but-unconfirmed write is `.unverified`.
+    func setVolume(serial: String, value: UInt16) throws -> DisplayVolume {
+        try volume(["--hardware-ddc-volume-set", serial, String(value)])
+    }
+
+    private func volume(_ arguments: [String]) throws -> DisplayVolume {
+        let output: ProcessOutput
+        do {
+            output = try run(arguments)
+        } catch ProcessRunError.timedOut(let seconds) {
+            throw DDCServiceError.unverified(
+                "DDC helper timed out after \(Int(seconds)) seconds.")
+        } catch {
+            throw DDCServiceError.childFailed("\(error)")
+        }
+        let detail = output.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch output.status {
+        case 0:
+            guard let volume = try? JSONDecoder().decode(
+                DisplayVolume.self, from: Data(output.stdout.utf8)) else {
+                throw DDCServiceError.unverified(
+                    detail.isEmpty ? "Invalid display volume output from DDC helper" : detail)
+            }
+            return volume
+        case 1, 2:
+            throw DDCServiceError.childFailed(
+                detail.isEmpty ? "DDC helper exited \(output.status)" : detail)
+        default:
+            throw DDCServiceError.unverified(
+                detail.isEmpty ? "No volume verification from DDC helper" : detail)
+        }
+    }
+
     private func read(_ arguments: [String]) throws -> String {
         let output: ProcessOutput
         do {

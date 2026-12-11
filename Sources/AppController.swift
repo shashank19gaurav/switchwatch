@@ -22,7 +22,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
     private var displayScanInFlight = false
     private var busy = false
 
-    private var config: Config?
+    private var config: Config? { didSet { syncAudioNameMaps() } }
     private var configError: String?
     private var engine: MonitorEngine?
     private var lastReport: HandoffReport?
@@ -31,6 +31,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
     private var latestPeripherals: [DeskDevice] = []
     private var controlsInFlight = false
     private var controlsGeneration = 0
+    private var audioController: AudioVolumeController?
+    private var audioState = AudioControlState()
+    weak var activeSpeakerItem: NSMenuItem?
+    weak var volumeMenuView: VolumeSliderMenuView?
+    weak var volumeNoteItem: NSMenuItem?
 
     private var notificationStatus: UNAuthorizationStatus = .notDetermined
     private var notificationRefresh = NotificationSettingsRefresh()
@@ -43,6 +48,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
         hardware = DeviceHardware()
         executor = ProfileExecutor(hardware: hardware)
         super.init()
+        let service = DDCService()
+        audioController = AudioVolumeController(
+            displays: { try service.displayIdentities() },
+            readDDCVolume: { try service.readVolume(serial: $0) },
+            setDDCVolume: { try service.setVolume(serial: $0, value: $1) },
+            onStateChange: { [weak self] state in
+                // Controller delivers on its queue; hop to main before touching menu/UI.
+                DispatchQueue.main.async { self?.audioStateChanged(state) }
+            })
     }
 
     /// Test seam: no status item or polling, synthetic config and controls,
@@ -69,8 +83,53 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
         statusItem?.menu = menu
         UNUserNotificationCenter.current().delegate = self
         loadConfig()
+        syncAudioNameMaps()
+        audioController?.startObserving()
+        audioController?.refresh()
         refreshNotificationStatus(requestIfNeeded: true)
         refreshUI()
+    }
+
+    /// Push a locked copy of the name maps to the audio controller (main thread
+    /// only) so its background queue never reads `config` directly.
+    private func syncAudioNameMaps() {
+        audioController?.updateNameMaps(
+            customNames: config?.deviceNames ?? [:],
+            cachedNames: config?.cachedProductNames ?? [:])
+    }
+
+    // internal (not private) so testAudioMenu can drive the live-update path
+    func audioStateChanged(_ state: AudioControlState) {
+        assert(Thread.isMainThread)
+        audioState = state
+        guard let item = activeSpeakerItem else { return }
+        item.title = Self.activeSpeakerTitle(state: state)
+        if let submenu = item.submenu {
+            let shown = submenu.items.compactMap { $0.representedObject as? String }
+            if shown != state.speakers.map(\.output.uid) {
+                // Rebuild directly into the live submenu. Reparenting items
+                // from a throwaway menu throws NSInternalInconsistencyException.
+                submenu.removeAllItems()
+                Self.populateActiveSpeakerSubmenu(submenu, state: state, target: self)
+            } else {
+                for child in submenu.items {
+                    guard let uid = child.representedObject as? String else { continue }
+                    child.state = (uid == state.active?.output.uid) ? .on : .off
+                }
+            }
+        }
+        volumeMenuView?.configure(state: state)
+        if let note = volumeNoteItem {
+            let text = Self.volumeNoteText(state: state)
+            note.title = text ?? ""
+            note.toolTip = text
+            note.isHidden = text == nil
+        }
+    }
+
+    @objc private func selectSpeaker(_ sender: NSMenuItem) {
+        guard let uid = sender.representedObject as? String else { return }
+        audioController?.selectSpeaker(uid: uid)
     }
 
     /// Menu-only app: show notifications even while it is frontmost.
@@ -87,6 +146,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        audioController?.stopObserving()
         pollTimer?.invalidate()
         pollTimer = nil
     }
@@ -575,10 +635,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
         // Pick up authorization granted in System Settings while running.
         refreshNotificationStatus()
         refreshControls()
+        audioController?.refresh()
         rebuildMenu()
     }
 
-    private func rebuildMenu() {
+    func rebuildMenu() {
         menu.removeAllItems()
         let customNames = config?.deviceNames ?? [:]
         let cachedNames = config?.cachedProductNames ?? [:]
@@ -772,6 +833,23 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
 
         menu.addItem(.separator())
 
+        let activeSpeaker = Self.activeSpeakerMenuItem(state: audioState, target: self)
+        activeSpeakerItem = activeSpeaker
+        menu.addItem(activeSpeaker)
+        let volumeItems = Self.volumeMenuItems(
+            state: audioState,
+            onVolume: { [weak self] percent, uid in
+                self?.audioController?.requestVolume(percent: percent, forSpeakerUID: uid)
+            },
+            onMute: { [weak self] uid in
+                self?.audioController?.toggleMute(forSpeakerUID: uid)
+            })
+        volumeNoteItem = volumeItems.count > 1 ? volumeItems[1] : nil
+        for item in volumeItems { menu.addItem(item) }
+        volumeMenuView = volumeItems.first?.view as? VolumeSliderMenuView
+
+        menu.addItem(.separator())
+
         let quitItem = NSMenuItem(
             title: "Quit SwitchWatch",
             action: #selector(quit),
@@ -923,6 +1001,63 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
         }
         item.submenu = submenu
         return item
+    }
+
+    static func activeSpeakerTitle(state: AudioControlState) -> String {
+        state.active.map { "Active Speaker: \($0.label)" } ?? "Active Speaker"
+    }
+
+    static func populateActiveSpeakerSubmenu(_ submenu: NSMenu, state: AudioControlState, target: AnyObject?) {
+        submenu.autoenablesItems = false
+        if state.speakers.isEmpty {
+            let empty = NSMenuItem(title: "No audio outputs detected", action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            submenu.addItem(empty)
+        } else {
+            for row in state.speakers {
+                // Selectable even when its volume backend is unavailable.
+                let child = NSMenuItem(
+                    title: row.label,
+                    action: #selector(AppController.selectSpeaker(_:)),
+                    keyEquivalent: "")
+                child.target = target
+                child.representedObject = row.output.uid
+                child.state = (row.output.uid == state.active?.output.uid) ? .on : .off
+                submenu.addItem(child)
+            }
+        }
+    }
+
+    static func activeSpeakerMenuItem(state: AudioControlState, target: AnyObject?) -> NSMenuItem {
+        let item = NSMenuItem(title: activeSpeakerTitle(state: state), action: nil, keyEquivalent: "")
+        let submenu = NSMenu()
+        populateActiveSpeakerSubmenu(submenu, state: state, target: target)
+        item.submenu = submenu
+        return item
+    }
+
+    static func volumeNoteText(state: AudioControlState) -> String? {
+        guard state.level == nil else { return nil }
+        if case .unavailable(let reason) = state.active?.backend { return reason }
+        return state.error
+    }
+
+    static func volumeMenuItems(
+        state: AudioControlState,
+        onVolume: @escaping (Int, String) -> Void,
+        onMute: @escaping (String) -> Void
+    ) -> [NSMenuItem] {
+        let view = VolumeSliderMenuView(onVolume: onVolume, onMute: onMute)
+        view.configure(state: state)
+        let item = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+        item.view = view
+        // The note row always follows the slider so live updates never
+        // insert/remove rows while the menu is open.
+        let note = NSMenuItem(title: volumeNoteText(state: state) ?? "", action: nil, keyEquivalent: "")
+        note.isEnabled = false
+        note.toolTip = volumeNoteText(state: state)
+        note.isHidden = volumeNoteText(state: state) == nil
+        return [item, note]
     }
 
     func configureNotificationsItem(_ item: NSMenuItem, status: UNAuthorizationStatus) {
@@ -1103,5 +1238,131 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
         button.imagePosition = .imageOnly
         button.title = presentation.title
         button.toolTip = presentation.description
+    }
+}
+
+/// Bottom volume row: mute button + slider + readout, hosted in a menu item.
+final class TrackingSlider: NSSlider {
+    var onMouseDown: (() -> Void)?
+    var onMouseUp: (() -> Void)?
+    override func mouseDown(with event: NSEvent) {
+        onMouseDown?()
+        super.mouseDown(with: event)
+        onMouseUp?()
+    }
+}
+
+final class VolumeSliderMenuView: NSView {
+    let slider = TrackingSlider(value: 0, minValue: 0, maxValue: 100, target: nil, action: nil)
+    let muteButton = NSButton()
+    let readout = NSTextField(labelWithString: "—")
+    private(set) var speakerUID: String?
+    private(set) var unavailableReason: String?
+    private var tracking = false
+    private var deferredState: AudioControlState?
+    private let onVolume: (Int, String) -> Void
+    private let onMute: (String) -> Void
+
+    init(onVolume: @escaping (Int, String) -> Void, onMute: @escaping (String) -> Void) {
+        self.onVolume = onVolume
+        self.onMute = onMute
+        super.init(frame: NSRect(x: 0, y: 0, width: 240, height: 30))
+        muteButton.isBordered = false
+        muteButton.setAccessibilityLabel("Mute")
+        slider.setAccessibilityLabel("Volume")
+        muteButton.contentTintColor = .labelColor
+        muteButton.target = self
+        muteButton.action = #selector(muteClicked)
+        muteButton.imageScaling = .scaleProportionallyDown
+        addSubview(muteButton)
+        slider.isContinuous = true
+        slider.target = self
+        slider.action = #selector(sliderChanged)
+        addSubview(slider)
+        readout.alignment = .right
+        readout.font = .monospacedDigitSystemFont(ofSize: 0, weight: .regular)
+        readout.textColor = .secondaryLabelColor
+        addSubview(readout)
+        slider.onMouseDown = { [weak self] in self?.beginTracking() }
+        slider.onMouseUp = { [weak self] in self?.endTracking() }
+    }
+
+    /// Test/driving seam: simulate the full mouseDown…mouseUp gesture.
+    func beginTracking() { tracking = true }
+    func endTracking() {
+        tracking = false
+        if let pending = deferredState {
+            deferredState = nil
+            configure(state: pending)
+        }
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { nil }
+
+    override func layout() {
+        super.layout()
+        let width = bounds.width
+        muteButton.frame = NSRect(x: 14, y: 4, width: 22, height: 22)
+        readout.frame = NSRect(x: width - 52, y: 7, width: 38, height: 16)
+        slider.frame = NSRect(x: 14 + 22 + 6, y: 5, width: width - 52 - 42 - 6, height: 20)
+    }
+
+    func configure(state: AudioControlState) {
+        // Mid-gesture (mouseDown…mouseUp): keep the bound UID and thumb; the
+        // latest state is applied on mouse-up so a stale readback can't snap
+        // the thumb back or rebind queued drag events to another speaker.
+        if tracking { deferredState = state; return }
+        speakerUID = state.active?.output.uid
+        toolTip = nil
+        unavailableReason = nil
+        guard let active = state.active else { setUnavailable(); return }
+        if case .unavailable(let reason) = active.backend {
+            unavailableReason = reason
+            toolTip = reason
+            setUnavailable()
+            return
+        }
+        slider.isEnabled = true
+        muteButton.isEnabled = true
+        guard let level = state.level else { setUnavailable(); return }
+        slider.doubleValue = Double(level.percent)
+        updateReadout(percent: level.percent, muted: level.isMuted)
+    }
+
+    private func setUnavailable() {
+        slider.isEnabled = false
+        muteButton.isEnabled = false
+        slider.doubleValue = 0
+        readout.stringValue = "—"
+        muteButton.image = applySymbol("speaker.slash.fill")
+    }
+
+    private func updateReadout(percent: Int, muted: Bool) {
+        let effective = muted ? 0 : percent
+        readout.stringValue = muted ? "Muted" : "\(effective)%"
+        let name: String
+        if muted || effective == 0 { name = "speaker.slash.fill" }
+        else if effective < 50 { name = "speaker.wave.1.fill" }
+        else { name = "speaker.wave.2.fill" }
+        muteButton.image = applySymbol(name)
+    }
+
+    private func applySymbol(_ name: String) -> NSImage? {
+        let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .regular)
+        return NSImage(systemSymbolName: name, accessibilityDescription: name)?.withSymbolConfiguration(config)
+    }
+
+    @objc private func sliderChanged() {
+        guard let uid = speakerUID else { return }
+        let percent = Int(slider.doubleValue.rounded())
+        readout.stringValue = "\(percent)%"
+        muteButton.image = applySymbol(percent == 0 ? "speaker.slash.fill" : (percent < 50 ? "speaker.wave.1.fill" : "speaker.wave.2.fill"))
+        onVolume(percent, uid)
+    }
+
+    @objc private func muteClicked() {
+        guard let uid = speakerUID else { return }
+        onMute(uid)
     }
 }

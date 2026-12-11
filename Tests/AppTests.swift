@@ -685,6 +685,166 @@ private func testFirstProfile(_ t: AppTestRunner) throws {
 
 // MARK: - Menu tests
 
+private func testAudioMenu(_ t: AppTestRunner) {
+    func row(_ uid: String, _ label: String, _ backend: SpeakerVolumeBackend, _ def: Bool = false) -> SpeakerRow {
+        SpeakerRow(
+            output: AudioOutputInfo(deviceID: 1, uid: uid, name: label, transport: "HDMI",
+                                    outputChannels: 2, hasNativeVolume: false, isDefault: def),
+            label: label, backend: backend)
+    }
+    let hdmi = row("uid-hdmi", "Monitor 1 (DELL S2725QC) · HDMI", .ddc(serial: "SER-A"), true)
+    let usbc = row("uid-usbc", "DELL S2725QC · USB-C", .ddc(serial: "SER-B"))
+    let mac = row("uid-mac", "Mac mini Speakers", .coreAudio(deviceID: 9))
+    let broken = row("uid-broken", "Fixed Output", .unavailable(reason: "Device has no volume control"))
+    let speakers = [hdmi, usbc, mac, broken]
+
+    var state = AudioControlState(speakers: speakers, active: hdmi,
+                                  level: VolumeLevel(percent: 50, isMuted: false))
+    let item = AppController.activeSpeakerMenuItem(state: state, target: nil)
+    t.equal(item.title, "Active Speaker: Monitor 1 (DELL S2725QC) · HDMI",
+            "active speaker title names the active row")
+    let children = item.submenu?.items ?? []
+    t.equal(children.map(\.title),
+            ["Monitor 1 (DELL S2725QC) · HDMI", "DELL S2725QC · USB-C", "Mac mini Speakers", "Fixed Output"],
+            "submenu lists distinct HDMI / USB-C Dell labels and Mac mini Speakers")
+    t.ok(children.first?.state == .on, "active speaker is checkmarked")
+    t.ok(children.dropFirst().allSatisfy { $0.state == .off },
+         "inactive speakers are unchecked")
+    t.ok(children.last?.isEnabled == true,
+         "an unavailable speaker stays selectable")
+    t.equal(children.first?.representedObject as? String, "uid-hdmi",
+            "clicking a speaker binds its UID")
+    t.equal(children.first?.action.map(NSStringFromSelector), "selectSpeaker:",
+            "clicking a speaker selects it")
+
+    let emptyItem = AppController.activeSpeakerMenuItem(state: AudioControlState(), target: nil)
+    t.equal(emptyItem.title, "Active Speaker", "no known speaker uses the bare title")
+    t.equal(emptyItem.submenu?.items.first?.title, "No audio outputs detected",
+            "empty speaker list shows a placeholder")
+    t.ok(emptyItem.submenu?.items.first?.isEnabled == false, "placeholder is disabled")
+
+    // Enabled volume for DDC and CoreAudio backends, bound to the active UID.
+    for (label, active, level) in [
+        ("DDC", hdmi, VolumeLevel(percent: 42, isMuted: false)),
+        ("CoreAudio", mac, VolumeLevel(percent: 10, isMuted: false)),
+    ] {
+        state = AudioControlState(speakers: speakers, active: active, level: level)
+        var volumeCall: (Int, String)?
+        let items = AppController.volumeMenuItems(
+            state: state,
+            onVolume: { volumeCall = ($0, $1) },
+            onMute: { _ in })
+        let view = items.first?.view as? VolumeSliderMenuView
+        t.ok(view != nil, "\(label) backend hosts a volume view")
+        t.ok(view?.slider.isEnabled == true, "\(label) slider is enabled")
+        t.equal(view?.speakerUID, active.output.uid, "\(label) slider binds the active UID")
+        t.equal(view?.slider.doubleValue, Double(level.percent), "\(label) slider shows the level")
+        view?.slider.doubleValue = 73
+        view?.slider.sendAction(view?.slider.action, to: view?.slider.target)
+        t.equal(volumeCall?.0, 73, "\(label) slider reports the new percent")
+        t.equal(volumeCall?.1, active.output.uid, "\(label) slider writes for the bound UID")
+    }
+
+    // Unavailable backend: disabled slider plus the reason item.
+    state = AudioControlState(speakers: speakers, active: broken, level: nil)
+    let disabledItems = AppController.volumeMenuItems(state: state, onVolume: { _, _ in }, onMute: { _ in })
+    let disabledView = disabledItems.first?.view as? VolumeSliderMenuView
+    t.ok(disabledView?.slider.isEnabled == false, "unavailable slider is disabled")
+    t.ok(disabledView?.muteButton.isEnabled == false, "unavailable mute button is disabled")
+    t.equal(disabledView?.readout.stringValue, "—", "unavailable readout is a dash")
+    t.ok(disabledItems.count > 1 && disabledItems.last?.title == "Device has no volume control",
+         "unavailable reason is shown")
+
+    // Mid-gesture race: a refresh for speaker B arriving during a mouseDown
+    // drag on A must not move the thumb or rebind the gesture's UID; the
+    // deferred state applies only on mouse-up.
+    var dragCalls: [(Int, String)] = []
+    let dragItems = AppController.volumeMenuItems(
+        state: AudioControlState(speakers: speakers, active: hdmi,
+                                 level: VolumeLevel(percent: 50, isMuted: false)),
+        onVolume: { dragCalls.append(($0, $1)) }, onMute: { _ in })
+    let dragView = dragItems.first?.view as? VolumeSliderMenuView
+    dragView?.beginTracking()
+    dragView?.slider.doubleValue = 66
+    dragView?.slider.sendAction(dragView?.slider.action, to: dragView?.slider.target)
+    dragView?.configure(state: AudioControlState(
+        speakers: speakers, active: usbc, level: VolumeLevel(percent: 5, isMuted: false)))
+    t.equal(dragView?.slider.doubleValue, 66, "mid-drag refresh does not snap the thumb back")
+    t.equal(dragView?.speakerUID, "uid-hdmi", "mid-drag refresh does not rebind the gesture UID")
+    dragView?.slider.doubleValue = 70
+    dragView?.slider.sendAction(dragView?.slider.action, to: dragView?.slider.target)
+    t.ok(dragCalls.last?.1 == "uid-hdmi", "queued drag events still write for speaker A")
+    dragView?.endTracking()
+    t.equal(dragView?.speakerUID, "uid-usbc", "deferred state applies after mouse-up")
+    t.equal(dragView?.slider.doubleValue, 5, "deferred level applies after mouse-up")
+
+    // Regression: audioStateChanged must rebuild the submenu by populating
+    // the live submenu directly, never by reparenting items from a throwaway
+    // menu (NSInternalInconsistencyException). Drive placeholder -> speakers
+    // -> reordered speakers on the same submenu/note objects.
+    let liveController = AppController(
+        config: Config(), controls: [],
+        executor: ProfileExecutor(hardware: HardwareFake(controls: [])),
+        presentBlocker: { _ in })
+    liveController.rebuildMenu()
+    // The menu ivar is private; reach the items via the weak refs.
+    let liveItem = liveController.activeSpeakerItem
+    let liveSubmenu = liveItem?.submenu
+    t.ok(liveItem != nil && liveSubmenu != nil, "live menu has an active-speaker submenu")
+    t.equal(liveSubmenu?.items.first?.title, "No audio outputs detected",
+            "live submenu starts as the placeholder")
+    let noteItem = liveController.volumeNoteItem
+    t.ok(noteItem != nil, "volume note item is always inserted after the slider")
+    t.ok(noteItem?.isHidden == true, "note item starts hidden with no error")
+
+    // Placeholder -> two speakers (must not throw). If reparenting regressed,
+    // this path raises NSInternalInconsistencyException and aborts the run.
+    liveController.audioStateChanged(AudioControlState(
+        speakers: [hdmi, mac], active: hdmi,
+        level: VolumeLevel(percent: 50, isMuted: false)))
+    t.ok(liveItem === liveController.activeSpeakerItem, "same active-speaker item survives live update")
+    t.ok(liveSubmenu === liveController.activeSpeakerItem?.submenu, "same submenu object survives live update")
+    t.equal(liveController.activeSpeakerItem?.title,
+            "Active Speaker: Monitor 1 (DELL S2725QC) · HDMI",
+            "live title follows the new active speaker")
+    t.equal(liveSubmenu?.items.map(\.title),
+            ["Monitor 1 (DELL S2725QC) · HDMI", "Mac mini Speakers"],
+            "live submenu rebuilt with the new speaker order")
+    t.ok(liveSubmenu?.items.first?.state == .on, "live checkmark on the active speaker")
+    t.ok(liveSubmenu?.items.last?.state == .off, "inactive speaker unchecked after live update")
+    t.ok(liveController.volumeNoteItem === noteItem, "same note item survives live update")
+    t.ok(noteItem?.isHidden == true, "note stays hidden when a level is present")
+
+    // Membership/order churn again + unavailable reason surfaces on the note.
+    liveController.audioStateChanged(AudioControlState(
+        speakers: [mac, broken], active: broken, level: nil))
+    t.equal(liveSubmenu?.items.map(\.title), ["Mac mini Speakers", "Fixed Output"],
+            "live submenu reflects changed membership and order")
+    t.ok(liveSubmenu?.items.last?.state == .on, "checkmarks move to the new active speaker")
+    t.ok(noteItem?.isHidden == false, "note shows when the backend is unavailable")
+    t.equal(noteItem?.title, "Device has no volume control", "note shows the unavailable reason")
+
+    // Error surfacing: level nil + state.error shows on the note; recovery hides it.
+    liveController.audioStateChanged(AudioControlState(
+        speakers: [hdmi], active: hdmi, level: nil, error: "Display reports no usable volume range"))
+    t.ok(noteItem?.isHidden == false, "note shows the error when level is nil")
+    t.equal(noteItem?.title, "Display reports no usable volume range", "note title is the error")
+    liveController.audioStateChanged(AudioControlState(
+        speakers: [hdmi], active: hdmi, level: VolumeLevel(percent: 33, isMuted: false)))
+    t.ok(noteItem?.isHidden == true, "note hides again once a level returns")
+
+    // Accessibility labels.
+    let axView = liveController.volumeMenuView
+    t.equal(axView?.muteButton.accessibilityLabel(), "Mute", "mute button has an accessibility label")
+    t.equal(axView?.slider.accessibilityLabel(), "Volume", "slider has an accessibility label")
+
+    // Nil active speaker is also disabled.
+    let nilItems = AppController.volumeMenuItems(
+        state: AudioControlState(speakers: speakers), onVolume: { _, _ in }, onMute: { _ in })
+    t.ok((nilItems.first?.view as? VolumeSliderMenuView)?.slider.isEnabled == false,
+         "no active speaker disables the slider")
+}
+
 private func testMenu(_ t: AppTestRunner) {
     // A resolved profile is a real "Switch to <system>" action.
     let ready = windowsProfile(monitor1Value: 18)
@@ -1188,6 +1348,7 @@ func runAppTests() throws -> Int {
     testReporting(t)
     testMonitor(t)
     testGating(t)
+    testAudioMenu(t)
     testMenu(t)
     testHeadlessArguments(t)
     testAlertRegressions(t)
