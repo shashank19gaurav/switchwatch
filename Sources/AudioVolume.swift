@@ -42,6 +42,8 @@ struct AudioControlState: Equatable {
     var level: VolumeLevel? = nil
     var mutedRestorePercent: Int? = nil
     var error: String? = nil
+    // Highest requested write generation that has finished (success, error, or discard).
+    var writeGeneration: UInt64 = 0
 }
 
 enum SpeakerResolver {
@@ -312,8 +314,10 @@ final class AudioVolumeController {
     private let listenerLock = NSLock()
     private var listeners: [(AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = []
     private var state = AudioControlState()
-    private var pendingDDC: (uid: String, serial: String, percent: Int, maxValue: UInt16?)?
+    private var pendingDDC: (uid: String, serial: String, percent: Int, maxValue: UInt16?, generation: UInt64)?
     private var ddcWriteScheduled = false
+    private let generationLock = NSLock()
+    private var lastGeneration: UInt64 = 0
     // Pushed from the main thread so refresh never reads config off-main.
     func updateNameMaps(customNames: [String: String], cachedNames: [String: String]) {
         nameLock.lock(); nameMaps = (customNames, cachedNames); nameLock.unlock()
@@ -384,6 +388,7 @@ final class AudioVolumeController {
 
     func selectSpeaker(uid: String) {
         queue.async {
+            if let discarded = self.pendingDDC { self.complete(discarded.generation) }
             self.pendingDDC = nil
             guard let row = self.state.speakers.first(where: { $0.output.uid == uid }) else { return }
             guard self.selectOutput(row.output.deviceID) else {
@@ -395,32 +400,40 @@ final class AudioVolumeController {
         }
     }
 
-    func requestVolume(percent: Int, forSpeakerUID uid: String) {
+    @discardableResult
+    func requestVolume(percent: Int, forSpeakerUID uid: String) -> UInt64 {
         let clamped = min(100, max(0, percent))
+        let generation = nextGeneration()
         queue.async {
-            guard let active = self.state.active, active.output.uid == uid else { return }
+            guard let active = self.state.active, active.output.uid == uid else { self.complete(generation); self.emit(); return }
             switch active.backend {
             case .coreAudio(let deviceID):
+                self.complete(generation)
                 guard let live = self.liveDefault(), live.uid == uid, live.deviceID == deviceID else {
                     self.refreshOnQueue(); return
                 }
                 if let level = self.setCoreAudioVolume(deviceID, clamped) { self.state.level = level }
                 self.emit()
             case .ddc(let serial):
-                self.pendingDDC = (uid, serial, clamped, self.state.level?.ddcMax)
+                self.pendingDDC = (uid, serial, clamped, self.state.level?.ddcMax, generation)
                 self.scheduleDDCWriteIfNeeded()
             case .unavailable(let reason):
+                self.complete(generation)
                 self.state.error = reason
                 self.emit()
             }
         }
+        return generation
     }
 
-    func toggleMute(forSpeakerUID uid: String) {
+    @discardableResult
+    func toggleMute(forSpeakerUID uid: String) -> UInt64 {
+        let generation = nextGeneration()
         queue.async {
-            guard let active = self.state.active, active.output.uid == uid else { return }
+            guard let active = self.state.active, active.output.uid == uid else { self.complete(generation); self.emit(); return }
             switch active.backend {
             case .coreAudio(let deviceID):
+                self.complete(generation)
                 // Read current state first (slow), then validate the live target
                 // immediately before each write.
                 guard let level = self.readCoreAudioVolume(deviceID) else {
@@ -450,7 +463,7 @@ final class AudioVolumeController {
                 }
                 self.emit()
             case .ddc(let serial):
-                guard let level = self.state.level else { return }
+                guard let level = self.state.level else { self.complete(generation); self.emit(); return }
                 let percent: Int
                 if !level.isMuted {
                     self.state.mutedRestorePercent = max(level.percent, 1)
@@ -459,17 +472,31 @@ final class AudioVolumeController {
                     percent = self.state.mutedRestorePercent ?? 50
                     self.state.mutedRestorePercent = nil
                 }
-                self.pendingDDC = (uid, serial, percent, self.state.level?.ddcMax)
+                self.pendingDDC = (uid, serial, percent, self.state.level?.ddcMax, generation)
                 self.scheduleDDCWriteIfNeeded()
             case .unavailable(let reason):
+                self.complete(generation)
                 self.state.error = reason
                 self.emit()
             }
         }
+        return generation
+    }
+
+    private func nextGeneration() -> UInt64 {
+        generationLock.lock(); defer { generationLock.unlock() }
+        lastGeneration += 1
+        return lastGeneration
     }
 
     // Internals (on queue)
     private func emit() { onStateChange(state) }
+
+    // Callers stamp at the start of work that finishes synchronously on this serial
+    // queue, so no emit can carry the generation before its write lands.
+    private func complete(_ generation: UInt64) {
+        state.writeGeneration = max(state.writeGeneration, generation)
+    }
 
     private func liveDefault() -> AudioOutputInfo? {
         listOutputs().first(where: { $0.isDefault })
@@ -523,6 +550,7 @@ final class AudioVolumeController {
     private func executePendingDDCWrite() {
         guard let pending = pendingDDC else { return }
         pendingDDC = nil
+        complete(pending.generation)
         // Slow work first: use the max captured with the gesture, else read it.
         var maxValue = pending.maxValue.flatMap { $0 > 0 ? $0 : nil }
         if maxValue == nil {
@@ -556,6 +584,6 @@ final class AudioVolumeController {
         } catch {
             state.error = error.localizedDescription
         }
-        if pendingDDC == nil { emit() }
+        emit()
     }
 }

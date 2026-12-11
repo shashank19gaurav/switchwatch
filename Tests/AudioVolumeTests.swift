@@ -15,6 +15,7 @@ func runAudioVolumeTests() throws -> Int {
     testControllerCoalescing(&t)
     testControllerMuteRace(&t)
     testControllerDDCRangeRace(&t)
+    testControllerWriteGeneration(&t)
     print(t.failed == 0
         ? "AudioVolume: all \(t.passed) checks passed."
         : "AudioVolume: \(t.failed) of \(t.passed + t.failed) checks FAILED.")
@@ -415,4 +416,54 @@ private func testControllerDDCRangeRace(_ t: inout TestReporter) {
     t.equal(fake.ddcWrites.count, 0, "DDC write is discarded when the default switches during the range read")
     lock.lock(); let refreshed = states.last; lock.unlock()
     t.equal(refreshed?.active?.output.uid, "10AC14B0-BBB", "state refreshes to the new speaker after the discarded write")
+}
+
+private func testControllerWriteGeneration(_ t: inout TestReporter) {
+    let fake = FakeAudioHardware()
+    let queue = DispatchQueue(label: "au.test.generation")
+    var states: [AudioControlState] = []
+    let lock = NSLock()
+    let controller = fake.makeController(queue: queue) { state in
+        lock.lock(); states.append(state); lock.unlock()
+    }
+    func last() -> AudioControlState? { lock.lock(); defer { lock.unlock() }; return states.last }
+    controller.refresh()
+    drain(queue)
+
+    // A refresh parked ahead of the write emits an older generation first.
+    fake.pauseDisplays = true
+    controller.refresh()
+    t.ok(fake.pauseEntered.wait(timeout: .now() + 5) == .success, "refresh is parked ahead of the write")
+    let written = controller.requestVolume(percent: 30, forSpeakerUID: "10AC14B0-AAA")
+    lock.lock(); let before = states.count; lock.unlock()
+    fake.pauseRelease.signal()
+    drain(queue)
+    lock.lock(); let emitted = Array(states[before...]); lock.unlock()
+    t.ok(emitted.count == 2 && emitted[0].writeGeneration < written,
+         "a readback emitted before the write lands carries an older generation")
+    t.ok(last()?.writeGeneration == written && last()?.level?.percent == 30,
+         "successful DDC write stamps its generation with the written level")
+
+    fake.ddcVolumes["SER-A"] = nil
+    let failed = controller.requestVolume(percent: 60, forSpeakerUID: "10AC14B0-AAA")
+    drain(queue)
+    t.ok(last()?.writeGeneration == failed && last()?.error != nil, "failed DDC write still stamps its generation")
+    t.ok(failed > written, "generations are monotonic")
+
+    // A pending DDC write discarded by a speaker switch still completes its generation.
+    fake.ddcVolumes["SER-A"] = DisplayVolume(current: 30, max: 100)
+    let writesBefore = fake.ddcWrites.count
+    fake.pauseDisplays = true
+    controller.refresh()
+    t.ok(fake.pauseEntered.wait(timeout: .now() + 5) == .success, "refresh is parked ahead of the discard")
+    let discarded = controller.requestVolume(percent: 90, forSpeakerUID: "10AC14B0-AAA")
+    controller.selectSpeaker(uid: "BuiltInOutputDevice")
+    fake.pauseRelease.signal()
+    drain(queue)
+    t.equal(fake.ddcWrites.count, writesBefore, "discarded write never reaches the display")
+    t.ok((last()?.writeGeneration ?? 0) >= discarded, "discarded write stamps its generation")
+
+    let core = controller.requestVolume(percent: 0, forSpeakerUID: "BuiltInOutputDevice")
+    drain(queue)
+    t.ok(last()?.writeGeneration == core && last()?.level?.percent == 0, "CoreAudio write stamps its generation")
 }

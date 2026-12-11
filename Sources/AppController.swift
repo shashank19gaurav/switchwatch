@@ -838,7 +838,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
         let volumeItems = Self.volumeMenuItems(
             state: audioState,
             onVolume: { [weak self] percent, uid in
-                self?.audioController?.requestVolume(percent: percent, forSpeakerUID: uid)
+                self?.audioController?.requestVolume(percent: percent, forSpeakerUID: uid) ?? 0
             },
             onMute: { [weak self] uid in
                 self?.audioController?.toggleMute(forSpeakerUID: uid)
@@ -1043,7 +1043,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
 
     static func volumeMenuItems(
         state: AudioControlState,
-        onVolume: @escaping (Int, String) -> Void,
+        onVolume: @escaping (Int, String) -> UInt64,
         onMute: @escaping (String) -> Void
     ) -> [NSMenuItem] {
         let view = VolumeSliderMenuView(onVolume: onVolume, onMute: onMute)
@@ -1260,10 +1260,13 @@ final class VolumeSliderMenuView: NSView {
     private var tracking = false
     private var dragDirty = false
     private var deferredState: AudioControlState?
-    private let onVolume: (Int, String) -> Void
+    // Our last committed write; readbacks older than it must not move the thumb.
+    private var awaiting: (generation: UInt64, uid: String)?
+    private var shownPercent: Int?
+    private let onVolume: (Int, String) -> UInt64
     private let onMute: (String) -> Void
 
-    init(onVolume: @escaping (Int, String) -> Void, onMute: @escaping (String) -> Void) {
+    init(onVolume: @escaping (Int, String) -> UInt64, onMute: @escaping (String) -> Void) {
         self.onVolume = onVolume
         self.onMute = onMute
         super.init(frame: NSRect(x: 0, y: 0, width: 240, height: 30))
@@ -1297,17 +1300,15 @@ final class VolumeSliderMenuView: NSView {
         tracking = false
         let dirty = dragDirty
         dragDirty = false
-        let boundUID = speakerUID
-        if dirty && isDDC, let uid = boundUID {
-            onVolume(Int(slider.doubleValue.rounded()), uid)
+        let percent = Int(slider.doubleValue.rounded())
+        if dirty, isDDC, let uid = speakerUID {
+            let latest = deferredState?.active?.output.uid == uid ? deferredState?.level?.percent : shownPercent
+            // Skip the I2C round-trip when releasing on the level the display already has.
+            if awaiting != nil || percent != latest { awaiting = (onVolume(percent, uid), uid) }
         }
         if let pending = deferredState {
             deferredState = nil
-            // Keep the thumb where the user released it; only apply a deferred
-            // state if the user didn't drag or the active speaker changed.
-            if !dirty || pending.active?.output.uid != boundUID {
-                configure(state: pending)
-            }
+            configure(state: pending)
         }
     }
 
@@ -1328,6 +1329,9 @@ final class VolumeSliderMenuView: NSView {
         // the thumb back or rebind queued drag events to another speaker.
         if tracking { deferredState = state; return }
         speakerUID = state.active?.output.uid
+        if let pending = awaiting, pending.uid != speakerUID || state.writeGeneration >= pending.generation {
+            awaiting = nil
+        }
         toolTip = nil
         guard let active = state.active else { setUnavailable(); return }
         if case .unavailable(let reason) = active.backend {
@@ -1340,11 +1344,14 @@ final class VolumeSliderMenuView: NSView {
         slider.isEnabled = true
         muteButton.isEnabled = true
         guard let level = state.level else { setUnavailable(); return }
+        guard awaiting == nil else { return }
+        shownPercent = level.percent
         slider.doubleValue = Double(level.percent)
         updateReadout(percent: level.percent, muted: level.isMuted)
     }
 
     private func setUnavailable() {
+        shownPercent = nil
         slider.isEnabled = false
         muteButton.isEnabled = false
         muteButton.setAccessibilityLabel("Mute")
@@ -1373,12 +1380,9 @@ final class VolumeSliderMenuView: NSView {
         guard let uid = speakerUID else { return }
         let percent = Int(slider.doubleValue.rounded())
         updateReadout(percent: percent, muted: percent == 0)
-        if tracking && isDDC {
-            dragDirty = true
-            return
-        }
-        if tracking { dragDirty = true }
-        onVolume(percent, uid)
+        // DDC drags commit once on mouse-up; CoreAudio writes live.
+        if tracking && isDDC { dragDirty = true; return }
+        awaiting = (onVolume(percent, uid), uid)
     }
 
     @objc private func muteClicked() {

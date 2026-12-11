@@ -732,7 +732,7 @@ private func testAudioMenu(_ t: AppTestRunner) {
         var volumeCall: (Int, String)?
         let items = AppController.volumeMenuItems(
             state: state,
-            onVolume: { volumeCall = ($0, $1) },
+            onVolume: { volumeCall = ($0, $1); return 1 },
             onMute: { _ in })
         let view = items.first?.view as? VolumeSliderMenuView
         t.ok(view != nil, "\(label) backend hosts a volume view")
@@ -747,7 +747,7 @@ private func testAudioMenu(_ t: AppTestRunner) {
 
     // Unavailable backend: disabled slider plus the reason item.
     state = AudioControlState(speakers: speakers, active: broken, level: nil)
-    let disabledItems = AppController.volumeMenuItems(state: state, onVolume: { _, _ in }, onMute: { _ in })
+    let disabledItems = AppController.volumeMenuItems(state: state, onVolume: { _, _ in 0 }, onMute: { _ in })
     let disabledView = disabledItems.first?.view as? VolumeSliderMenuView
     t.ok(disabledView?.slider.isEnabled == false, "unavailable slider is disabled")
     t.ok(disabledView?.muteButton.isEnabled == false, "unavailable mute button is disabled")
@@ -762,7 +762,7 @@ private func testAudioMenu(_ t: AppTestRunner) {
     let dragItems = AppController.volumeMenuItems(
         state: AudioControlState(speakers: speakers, active: hdmi,
                                  level: VolumeLevel(percent: 50, isMuted: false)),
-        onVolume: { dragCalls.append(($0, $1)) }, onMute: { _ in })
+        onVolume: { dragCalls.append(($0, $1)); return UInt64(dragCalls.count) }, onMute: { _ in })
     let dragView = dragItems.first?.view as? VolumeSliderMenuView
     dragView?.beginTracking()
     dragView?.slider.doubleValue = 66
@@ -786,7 +786,7 @@ private func testAudioMenu(_ t: AppTestRunner) {
     let smoothItems = AppController.volumeMenuItems(
         state: AudioControlState(speakers: speakers, active: hdmi,
                                  level: VolumeLevel(percent: 100, isMuted: false)),
-        onVolume: { smoothCalls.append(($0, $1)) }, onMute: { _ in })
+        onVolume: { smoothCalls.append(($0, $1)); return UInt64(smoothCalls.count) }, onMute: { _ in })
     let smoothView = smoothItems.first?.view as? VolumeSliderMenuView
     smoothView?.beginTracking()
     smoothView?.slider.doubleValue = 40
@@ -797,6 +797,81 @@ private func testAudioMenu(_ t: AppTestRunner) {
     t.equal(smoothView?.slider.doubleValue, 40, "stale same-speaker refresh does not snap thumb back to 100%")
     t.equal(smoothCalls.count, 1, "one smooth DDC write is sent")
     t.ok(smoothCalls.first?.0 == 40 && smoothCalls.first?.1 == "uid-hdmi", "write targets 40% on the bound speaker")
+
+    // Post-mouse-up: a readback older than the committed write must not snap the
+    // thumb back; the write's own completion (success or error) applies as-is.
+    func gestureView(_ active: SpeakerRow, _ percent: Int) -> (VolumeSliderMenuView?, () -> [(Int, String)]) {
+        var calls: [(Int, String)] = []
+        let view = AppController.volumeMenuItems(
+            state: AudioControlState(speakers: speakers, active: active,
+                                     level: VolumeLevel(percent: percent, isMuted: false)),
+            onVolume: { calls.append(($0, $1)); return UInt64(calls.count) }, onMute: { _ in })
+            .first?.view as? VolumeSliderMenuView
+        return (view, { calls })
+    }
+    func drag(_ view: VolumeSliderMenuView?, to percent: Double) {
+        view?.beginTracking()
+        view?.slider.doubleValue = percent
+        view?.slider.sendAction(view?.slider.action, to: view?.slider.target)
+    }
+    for (label, completed) in [
+        ("success", AudioControlState(speakers: speakers, active: hdmi,
+                                      level: VolumeLevel(percent: 61, isMuted: false), writeGeneration: 1)),
+        ("error", AudioControlState(speakers: speakers, active: hdmi,
+                                    level: VolumeLevel(percent: 30, isMuted: false),
+                                    error: "Display DEMO did not confirm the requested value", writeGeneration: 1)),
+    ] {
+        let (view, _) = gestureView(hdmi, 30)
+        drag(view, to: 60)
+        view?.endTracking()
+        view?.configure(state: AudioControlState(speakers: speakers, active: hdmi,
+                                                 level: VolumeLevel(percent: 30, isMuted: false)))
+        t.equal(view?.slider.doubleValue, 60, "\(label): stale readback after mouse-up does not snap the thumb back")
+        t.equal(view?.readout.stringValue, "60%", "\(label): stale readback leaves the readout at the released value")
+        view?.configure(state: completed)
+        t.equal(view?.slider.doubleValue, Double(completed.level?.percent ?? -1),
+                "\(label): the write's own completion applies to the thumb")
+    }
+
+    // A same-speaker switch to an unavailable backend mid-drag survives mouse-up.
+    let (lostView, _) = gestureView(hdmi, 30)
+    drag(lostView, to: 60)
+    let lostHDMI = row("uid-hdmi", "Monitor 1 (DELL S2725QC) · HDMI",
+                       .unavailable(reason: "Display could not be matched for DDC volume"), true)
+    lostView?.configure(state: AudioControlState(speakers: speakers, active: lostHDMI))
+    lostView?.endTracking()
+    t.ok(lostView?.slider.isEnabled == false, "same-UID unavailable transition during a drag applies on mouse-up")
+    t.equal(lostView?.readout.stringValue, "—", "unavailable readout shows after mouse-up")
+
+    // CoreAudio drag to 0% lands as {0, unmuted}, ignoring an older deferred readback.
+    let (zeroView, zeroCalls) = gestureView(mac, 10)
+    drag(zeroView, to: 0)
+    zeroView?.configure(state: AudioControlState(speakers: speakers, active: mac,
+                                                 level: VolumeLevel(percent: 10, isMuted: false)))
+    zeroView?.endTracking()
+    t.equal(zeroView?.slider.doubleValue, 0, "older CoreAudio readback does not snap a 0% drag back")
+    zeroView?.configure(state: AudioControlState(speakers: speakers, active: mac,
+                                                 level: VolumeLevel(percent: 0, isMuted: false), writeGeneration: 1))
+    t.equal(zeroView?.slider.doubleValue, 0, "CoreAudio 0% write applies after mouse-up")
+    t.equal(zeroView?.readout.stringValue, "0%", "CoreAudio 0% shows as 0%, not muted")
+    t.equal(zeroCalls().count, 1, "CoreAudio drag writes live")
+
+    // The matching completion delivered mid-drag applies on mouse-up as 0%, not Muted.
+    let (zeroDragView, _) = gestureView(mac, 10)
+    drag(zeroDragView, to: 0)
+    zeroDragView?.configure(state: AudioControlState(speakers: speakers, active: mac,
+                                                     level: VolumeLevel(percent: 0, isMuted: false), writeGeneration: 1))
+    zeroDragView?.endTracking()
+    t.equal(zeroDragView?.slider.doubleValue, 0, "mid-drag CoreAudio 0% completion applies on mouse-up")
+    t.equal(zeroDragView?.readout.stringValue, "0%", "mid-drag CoreAudio 0% completion reads 0%, not Muted")
+
+    // Releasing a DDC drag on the level the display already has skips the I2C write.
+    let (sameView, sameCalls) = gestureView(hdmi, 30)
+    drag(sameView, to: 45)
+    sameView?.slider.doubleValue = 30
+    sameView?.slider.sendAction(sameView?.slider.action, to: sameView?.slider.target)
+    sameView?.endTracking()
+    t.equal(sameCalls().count, 0, "releasing on the current level sends no DDC write")
 
     // Regression: audioStateChanged must rebuild the submenu by populating
     // the live submenu directly, never by reparenting items from a throwaway
@@ -867,7 +942,7 @@ private func testAudioMenu(_ t: AppTestRunner) {
 
     // Nil active speaker is also disabled.
     let nilItems = AppController.volumeMenuItems(
-        state: AudioControlState(speakers: speakers), onVolume: { _, _ in }, onMute: { _ in })
+        state: AudioControlState(speakers: speakers), onVolume: { _, _ in 0 }, onMute: { _ in })
     t.ok((nilItems.first?.view as? VolumeSliderMenuView)?.slider.isEnabled == false,
          "no active speaker disables the slider")
 }
