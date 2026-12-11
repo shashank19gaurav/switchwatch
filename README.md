@@ -10,6 +10,10 @@ No runtime dependency on BetterDisplay, Apple Shortcuts, or `m1ddc`.
 
 ## Features
 
+<p align="center">
+  <img src="docs/settings.png" alt="SwitchWatch macOS Settings window" width="680">
+</p>
+
 - **One-click desk profiles:** Top-level **Switch to &lt;system&gt;** action runs preflighted monitor DDC input changes first and Logitech HID++ mouse channel switches last so you keep pointer control.
 - **Per-device manual controls:** **Monitors & Mice** submenu lets you switch any individual monitor input (`USB-C`, `HDMI 1`, `HDMI 2`, etc.) or Logitech channel with live readback checkmarks.
 - **Interview-safe disconnect alerts (Style B):**
