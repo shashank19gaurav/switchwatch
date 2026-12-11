@@ -1,0 +1,17 @@
+{
+  "profiles": [
+    {
+      "id": "15E24530-6952-41AD-9E55-A8A09700BB37",
+      "system": "Example workstation",
+      "steps": [
+        { "deviceID": "display:DEMO001", "kind": "displayInput", "value": 27 },
+        { "deviceID": "display:DEMO002", "kind": "displayInput", "value": null }
+      ],
+      "expectedDepartures": ["display:DEMO001", "display:DEMO002"]
+    }
+  ],
+  "alertPreferences": {
+    "display:DEMO001": false,
+    "display:DEMO002": false
+  }
+}
