@@ -596,6 +596,24 @@ private func testInventoryNoise(_ t: inout TestReporter) {
     t.ok(!mouseRows.contains { $0.id == "bluetooth:665544332211" },
          "a Continuity phone is hidden")
 
+    // Unclassified BLE (class 0/0) Continuity companions (including NBSP in
+    // "Apple\u{00A0}Watch") and wearable-class devices are hidden, while an
+    // unrelated class-0 peripheral survives.
+    let continuityBLE = DeviceHardware.buildInventory(
+        displays: [],
+        registry: RegistrySnapshot(bluetooth: [
+            bluetoothRecord(address: "10:20:30:40:50:60", name: "Fixture\u{2019}s iPhone",
+                            majorClass: 0, minorClass: 0),
+            bluetoothRecord(address: "10:20:30:40:50:61", name: "Fixture\u{2019}s Apple\u{00A0}Watch",
+                            majorClass: 0, minorClass: 0),
+            bluetoothRecord(address: "10:20:30:40:50:62", name: "Fixture Wearable",
+                            majorClass: 7, minorClass: 1),
+            bluetoothRecord(address: "10:20:30:40:50:63", name: "Fixture BLE Peripheral",
+                            majorClass: 0, minorClass: 0),
+        ]))
+    t.equal(continuityBLE.map(\.id), ["bluetooth:102030405063"],
+            "unclassified iPhone/Apple Watch and wearables are hidden; unrelated class-0 peripheral stays")
+
     // An alias-only scan that precedes HID discovery adds nothing for a
     // pointing/combo peripheral (Peripheral1 bits 0x20/0x30), so the engine can
     // never retain an alias row the HID sample later replaces. A gamepad

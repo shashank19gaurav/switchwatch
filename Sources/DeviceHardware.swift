@@ -893,13 +893,36 @@ struct DeviceHardware: DeviceHardwareType {
     }
 
     static func isHIDAliasClass(_ record: BluetoothRecord) -> Bool {
-        if record.majorClass == Int(kBluetoothDeviceClassMajorPhone) { return true }
+        if record.majorClass == Int(kBluetoothDeviceClassMajorPhone)
+            || record.majorClass == Int(kBluetoothDeviceClassMajorWearable) {
+            return true
+        }
+        // Continuity iPhones and Apple Watches report unclassified BLE class 0/0
+        // (and macOS puts a non-breaking space in "Apple\u{00A0}Watch").
+        if isUnclassifiedBluetoothClass(record) && isContinuityCompanionName(record.name) {
+            return true
+        }
         guard record.majorClass == Int(kBluetoothDeviceClassMajorPeripheral),
               let minor = record.minorClass else { return false }
         // Peripheral1 pointing/combo bits occupy bits 5..4 of the 6-bit minor class.
         let subtype = minor & 0x30
         return subtype == Int(kBluetoothDeviceClassMinorPeripheral1Pointing)
             || subtype == Int(kBluetoothDeviceClassMinorPeripheral1Combo)
+    }
+
+    private static func isUnclassifiedBluetoothClass(_ record: BluetoothRecord) -> Bool {
+        guard let major = record.majorClass else { return true }
+        return major == Int(kBluetoothDeviceClassMajorMiscellaneous)
+            || major == Int(kBluetoothDeviceClassMajorUnclassified)
+    }
+
+    private static func isContinuityCompanionName(_ name: String?) -> Bool {
+        guard let name else { return false }
+        let words = name.lowercased()
+            .split { !$0.isLetter && !$0.isNumber }
+            .map(String.init)
+        if words.contains("iphone") { return true }
+        return zip(words, words.dropFirst()).contains { $0 == "apple" && $1 == "watch" }
     }
 
     /// Best effort: a CoreAudio UID for a Bluetooth device usually contains the
