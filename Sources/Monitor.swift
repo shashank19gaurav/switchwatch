@@ -7,6 +7,7 @@ struct MonitorTiming {
     var departureTimeout: TimeInterval = 12
     var reconnectGrace: TimeInterval = 4
     var failureSettle: TimeInterval = 3
+    var unwatchedPruneAfter: TimeInterval = 60
 }
 
 enum LinkPhase: Equatable {
@@ -219,11 +220,6 @@ struct MonitorEngine {
             if let scanError = scanError {
                 return "Device scan failed: \(scanError)"
             }
-            let missing = confirmedMissing
-            if !missing.isEmpty {
-                let names = missing.map { devices[$0]?.name ?? $0 }.sorted()
-                return "Missing: \(names.joined(separator: ", "))"
-            }
             return "Monitoring"
         }
     }
@@ -319,6 +315,7 @@ struct MonitorEngine {
 
     mutating func tick(at date: Date) -> [MonitorEffect] {
         now = date
+        pruneUnwatchedAbsent()
         return advancePhase()
     }
 
@@ -411,7 +408,23 @@ struct MonitorEngine {
         } else {
             effects.append(contentsOf: evaluateAlerts(observedIDs: observedIDs))
         }
+        pruneUnwatchedAbsent()
         return effects
+    }
+
+    private mutating func pruneUnwatchedAbsent() {
+        let stale = absentSince.compactMap { id, since -> String? in
+            guard !presentIDs.contains(id),
+                  alertsEnabled[id] != true,
+                  now.timeIntervalSince(since) > timing.unwatchedPruneAfter else { return nil }
+            return id
+        }
+        for id in stale {
+            devices.removeValue(forKey: id)
+            absentSince.removeValue(forKey: id)
+            presentSince.removeValue(forKey: id)
+            alertDelivery.removeValue(forKey: id)
+        }
     }
 
     mutating func scanFailed(_ message: String, at date: Date) -> [MonitorEffect] {

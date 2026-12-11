@@ -322,15 +322,16 @@ struct DeviceHardware: DeviceHardwareType {
                 productID: existing.productID ?? device.productID)
         }
 
-        // Displays. A duplicate EDID serial is demoted to an inventory-only
-        // identity instead of merging two physical panels into one row.
+        // Displays. Transient/generic external placeholders (CoreGraphics rows
+        // with no EDID serial, or unnamed "Display" / "Display <v>-<p>" rows)
+        // are ignored; built-in and named serial-less DDC panels are retained.
         var displayIDs = Set<String>()
         for identity in displays {
             let serial = identity.serial?.trimmingCharacters(in: .whitespacesAndNewlines)
             let id: String
             if let serial, !serial.isEmpty {
                 id = DeviceIdentifier.display(serial: serial)
-            } else if !identity.fallback.isEmpty {
+            } else if !isTransientDisplayPlaceholder(identity), !identity.fallback.isEmpty {
                 id = DeviceIdentifier.displayFallback(token: identity.fallback)
             } else {
                 continue
@@ -484,13 +485,42 @@ struct DeviceHardware: DeviceHardwareType {
         let hidAddresses = Set(registry.hid.compactMap {
             $0.deviceAddress.flatMap(DeviceIdentifier.bluetoothAddress)
         })
+        // Name fallback applies only when unambiguous: exactly one address-less
+        // Bluetooth HID row and exactly one IOBluetooth record share the token.
+        var addresslessHIDByToken: [String: Set<String>] = [:]
+        for (index, hid) in registry.hid.enumerated() where !foldedHID.contains(index) {
+            guard hid.vendorID > 0, hid.productID > 0,
+                  isBluetoothTransport(hid.transport),
+                  hid.deviceAddress.flatMap(DeviceIdentifier.bluetoothAddress) == nil,
+                  hid.serial.flatMap(DeviceIdentifier.bluetoothAddress) == nil else {
+                continue
+            }
+            let token = productToken(hid.product ?? "")
+            guard !token.isEmpty else { continue }
+            let id = DeviceIdentifier.hid(
+                vendorID: hid.vendorID, productID: hid.productID, transport: hid.transport,
+                serial: hid.serial, deviceAddress: hid.deviceAddress, locationID: hid.locationID)
+            addresslessHIDByToken[token, default: []].insert(id)
+        }
+        var btCountByToken: [String: Int] = [:]
+        for record in registry.bluetooth where !isHIDAliasClass(record) {
+            let token = productToken(record.name ?? "")
+            if !token.isEmpty { btCountByToken[token, default: 0] += 1 }
+        }
+        let unambiguousHIDNameTokens = Set(addresslessHIDByToken.compactMap { token, ids in
+            ids.count == 1 && btCountByToken[token] == 1 ? token : nil
+        })
+
         var bluetoothSeen = Set<String>()
         for record in registry.bluetooth {
             guard let address = DeviceIdentifier.bluetoothAddress(record.address),
                   !isHIDAliasClass(record),
                   bluetoothSeen.insert(address).inserted else { continue }
             let id = "bluetooth:\(address)"
-            guard !hidAddresses.contains(address), rows[id] == nil,
+            let nameToken = productToken(record.name ?? "")
+            guard !hidAddresses.contains(address),
+                  rows[id] == nil,
+                  (nameToken.isEmpty || !unambiguousHIDNameTokens.contains(nameToken)),
                   !audioMentions(address: address, audio: registry.audio) else {
                 continue
             }
@@ -897,9 +927,10 @@ struct DeviceHardware: DeviceHardwareType {
             || record.majorClass == Int(kBluetoothDeviceClassMajorWearable) {
             return true
         }
-        // Continuity iPhones and Apple Watches report unclassified BLE class 0/0
-        // (and macOS puts a non-breaking space in "Apple\u{00A0}Watch").
-        if isUnclassifiedBluetoothClass(record) && isContinuityCompanionName(record.name) {
+        // Continuity companions and BLE HID pointers/keyboards report
+        // unclassified BLE class 0/0; HID owns those pointers' canonical IDs.
+        if isUnclassifiedBluetoothClass(record)
+            && (isContinuityCompanionName(record.name) || isKnownBLEHIDAliasName(record.name)) {
             return true
         }
         guard record.majorClass == Int(kBluetoothDeviceClassMajorPeripheral),
@@ -923,6 +954,16 @@ struct DeviceHardware: DeviceHardwareType {
             .map(String.init)
         if words.contains("iphone") { return true }
         return zip(words, words.dropFirst()).contains { $0 == "apple" && $1 == "watch" }
+    }
+
+    private static func isKnownBLEHIDAliasName(_ name: String?) -> Bool {
+        guard let name else { return false }
+        let token = productToken(name)
+        let prefixes = [
+            "mxmaster", "mxanywhere", "mxvertical", "mxergo", "mxkeys",
+            "magicmouse", "magictrackpad", "magickeyboard",
+        ]
+        return prefixes.contains { token.hasPrefix($0) }
     }
 
     /// Best effort: a CoreAudio UID for a Bluetooth device usually contains the
@@ -957,6 +998,23 @@ struct DeviceHardware: DeviceHardwareType {
             return "Display"
         }
         return name
+    }
+
+    static func isTransientDisplayPlaceholder(_ identity: DisplayIdentity) -> Bool {
+        if identity.builtin { return false }
+        if identity.fallback.hasPrefix("cg-") { return true }
+        let trimmed = identity.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if trimmed.isEmpty || trimmed.caseInsensitiveCompare("display") == .orderedSame {
+            return true
+        }
+        if trimmed.lowercased().hasPrefix("display ") {
+            let suffix = trimmed.dropFirst("display ".count)
+            let parts = suffix.split(separator: "-", omittingEmptySubsequences: false)
+            if parts.count == 2 && parts.allSatisfy({ !$0.isEmpty && $0.allSatisfy(\.isNumber) }) {
+                return true
+            }
+        }
+        return false
     }
 
     private static let videoInterfaceClass = 0x0E

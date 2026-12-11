@@ -895,6 +895,50 @@ private func testMenu(_ t: AppTestRunner) {
         for: coldEngine.confirmedMissingEntries, timeZone: TimeZone(secondsFromGMT: 0)!)
     t.equal(coldHeader.first?.title, "⚠ Disconnected: usb:missing-cam (since 22:13)",
             "cold-start missing device still populates the red dropdown header")
+    t.equal(coldEngine.statusText, "Monitoring",
+            "statusText omits the duplicate grey Missing: summary row")
+
+    // Custom device names format identical monitors distinctly in controls and headers.
+    let names = ["display:M1": "Monitor 1", "display:M2": "Monitor 2"]
+    t.equal(Config.displayName(for: "display:M1", productName: "DELL S2725QC", customNames: names),
+            "Monitor 1 (DELL S2725QC)", "custom label prefixes the product name")
+    t.equal(Config.displayName(for: "display:M3", productName: "DELL S2725QC", customNames: names),
+            "DELL S2725QC", "unlabeled device keeps its product name")
+    let labeledMenu = AppController.controlsMenu(
+        monitors: [
+            DeviceControl(
+                device: DeskDevice(id: "display:M2", name: "DELL S2725QC", category: .display),
+                kind: .displayInput, choices: [DeviceChoice(value: 27, name: "USB-C")], current: 27),
+            DeviceControl(
+                device: DeskDevice(id: "display:M1", name: "DELL S2725QC", category: .display),
+                kind: .displayInput, choices: [DeviceChoice(value: 17, name: "HDMI 1")], current: 17),
+        ],
+        logitechs: [],
+        blockers: [],
+        customNames: names,
+        target: nil)
+    t.equal(labeledMenu?.submenu?.items.map(\.title),
+            ["Monitor 1 (DELL S2725QC)", "Monitor 2 (DELL S2725QC)"],
+            "Monitors & Mice uses configured labels in deterministic order")
+
+    // Auto-prune unwatched absent devices after >60s; keep watched absent devices.
+    var pruneEngine = MonitorEngine(
+        timing: MonitorTiming(startupGrace: 0, absenceConfirm: 2, unwatchedPruneAfter: 60),
+        start: t0)
+    let watched = DeskDevice(id: "usb:watched", name: "Fixture Cam", category: .webcam)
+    let unwatched = DeskDevice(id: "display:TEMP", name: "Transient Panel", category: .display)
+    _ = pruneEngine.scanSucceeded(
+        [watched, unwatched], alerts: ["usb:watched": true, "display:TEMP": false], at: t0)
+    _ = pruneEngine.scanSucceeded(
+        [], alerts: ["usb:watched": true, "display:TEMP": false], at: t0.addingTimeInterval(1))
+    _ = pruneEngine.tick(at: t0.addingTimeInterval(59))
+    t.ok(pruneEngine.devices["display:TEMP"] != nil,
+         "unwatched device stays within the 60s prune window")
+    _ = pruneEngine.tick(at: t0.addingTimeInterval(62))
+    t.ok(pruneEngine.devices["display:TEMP"] == nil,
+         "unwatched absent device is pruned after >60s")
+    t.ok(pruneEngine.devices["usb:watched"] != nil,
+         "watched absent device is retained as missing past 60s")
 }
 
 // MARK: - Suite entry point

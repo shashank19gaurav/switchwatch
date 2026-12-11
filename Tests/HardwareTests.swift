@@ -436,17 +436,17 @@ private func testDisplayMerging(_ t: inout TestReporter) {
 
     let cgRows = DeviceHardware.buildInventory(displays: unmatched, registry: RegistrySnapshot())
     t.ok(cgRows.contains { $0.id == "display:M3" }, "the DDC row keeps its writable ID")
-    t.ok(cgRows.contains { $0.id == "display-inventory:cg-4" },
-         "the unmatched CG row is inventory-only")
+    t.ok(!cgRows.contains { $0.id == "display-inventory:cg-4" },
+         "a transient external CG display without an EDID serial is ignored")
     t.equal(DeviceIdentifier.displaySerial(from: "display-inventory:cg-4"), nil,
-            "the CG row can never be written")
+            "a fallback CG identifier can never be written")
 }
 
 private func testDisplayInventory(_ t: inout TestReporter) {
     let ddc = identity(serial: "M1", name: "Left", fallback: "reg-1")
     let builtin = identity(
         name: "Built-in Display", fallback: "cg-builtin", builtin: true)
-    let externalCG = identity(name: "Display 1-2", fallback: "cg-external")
+    let externalCG = identity(name: "Display 4268-41587", fallback: "cg-external")
 
     let hardware = DeviceHardware(sources: .init(
         registry: { RegistrySnapshot() },
@@ -454,10 +454,10 @@ private func testDisplayInventory(_ t: inout TestReporter) {
         cgDisplays: { [externalCG, builtin] }))
     do {
         let rows = try hardware.inventory()
-        t.equal(rows.count, 3, "a DDC panel does not hide the other CG displays")
+        t.equal(rows.count, 2, "transient external CG displays without an EDID serial are ignored")
         t.ok(rows.contains { $0.id == "display:M1" }, "the DDC row is writable")
-        t.ok(rows.contains { $0.id == "display-inventory:cg-external" },
-             "the unmatched external CG row is retained")
+        t.ok(!rows.contains { $0.id == "display-inventory:cg-external" },
+             "generic external CG display without EDID serial is dropped")
         t.ok(rows.contains { $0.id == "display-inventory:cg-builtin" },
              "the built-in CG row is retained")
     } catch {
@@ -470,7 +470,7 @@ private func testDisplayInventory(_ t: inout TestReporter) {
         cgDisplays: { [externalCG, builtin] }))
     do {
         let rows = try failedDDC.inventory()
-        t.equal(rows.count, 2, "a failed DDC scan falls back to every CG display")
+        t.equal(rows.count, 1, "a failed DDC scan keeps only built-in CG displays, not generic externals")
         t.ok(rows.allSatisfy { DeviceIdentifier.displaySerial(from: $0.id) == nil },
              "CG fallback display rows are inventory-only")
     } catch {
@@ -485,6 +485,16 @@ private func testDisplayInventory(_ t: inout TestReporter) {
     } catch {
         t.ok(true, "a failed registry read propagates")
     }
+
+    let namedSerialLessDDC = DeviceHardware.buildInventory(
+        displays: [
+            identity(serial: nil, name: "Fixture Studio Display", fallback: "reg-named"),
+            identity(serial: nil, name: "Display", fallback: "reg-generic"),
+            identity(serial: nil, name: "Display 4268-41587", fallback: "cg-4268"),
+        ],
+        registry: RegistrySnapshot())
+    t.equal(namedSerialLessDDC.map(\.id), ["display-inventory:reg-named"],
+            "a named serial-less DDC panel is kept while generic/CG placeholders are dropped")
 
     let duplicate = DeviceHardware.buildInventory(
         displays: [
@@ -613,6 +623,81 @@ private func testInventoryNoise(_ t: inout TestReporter) {
         ]))
     t.equal(continuityBLE.map(\.id), ["bluetooth:102030405063"],
             "unclassified iPhone/Apple Watch and wearables are hidden; unrelated class-0 peripheral stays")
+
+    // An unclassified class-0 BLE alias for a Logitech pointer (e.g. MX Master 3)
+    // never adds a second row before or alongside HID discovery.
+    let blePointerOnly = DeviceHardware.buildInventory(
+        displays: [],
+        registry: RegistrySnapshot(bluetooth: [
+            bluetoothRecord(address: "AA:11:22:33:44:55", name: "MX Master 3",
+                            majorClass: 0, minorClass: 0),
+        ]))
+    t.ok(blePointerOnly.isEmpty, "class-0 BLE MX Master 3 alias alone adds no row")
+
+    let blePointerWithHID = DeviceHardware.buildInventory(
+        displays: [],
+        registry: RegistrySnapshot(
+            hid: [hidRecord(
+                vendorID: 0x046D, productID: 0xB023, name: "MX Master 3",
+                transport: "Bluetooth Low Energy", usage: 2,
+                serial: "FIX-MX-SERIAL", deviceAddress: nil, locationID: nil)],
+            bluetooth: [
+                bluetoothRecord(address: "AA:11:22:33:44:55", name: "MX Master 3",
+                                majorClass: 0, minorClass: 0),
+            ]))
+    t.equal(blePointerWithHID.map(\.id), ["bluetooth:fix-mx-serial"],
+            "HID serial owns MX Master 3 without duplicating the IOBluetooth alias")
+
+    // Unambiguous name fallback: one address-less HID row + one non-allowlisted
+    // BLE record with the same name dedupes cleanly.
+    let singleNameFallback = DeviceHardware.buildInventory(
+        displays: [],
+        registry: RegistrySnapshot(
+            hid: [hidRecord(
+                vendorID: 0x4444, productID: 0x0009, name: "Fixture Custom Pad",
+                transport: "Bluetooth", usagePage: 0x01, usage: 0x05,
+                serial: "FIX-CUSTOM-1", deviceAddress: nil, locationID: nil)],
+            bluetooth: [
+                bluetoothRecord(address: "BB:11:22:33:44:55", name: "Fixture Custom Pad",
+                                majorClass: 5, minorClass: 0x02),
+            ]))
+    t.equal(singleNameFallback.map(\.id), ["bluetooth:fix-custom-1"],
+            "unambiguous address-less HID row suppresses its single matching BLE alias")
+
+    // Two identical BLE devices: name fallback is ambiguous, so the second
+    // physical unit is never hidden.
+    let twoIdenticalPads = DeviceHardware.buildInventory(
+        displays: [],
+        registry: RegistrySnapshot(
+            hid: [hidRecord(
+                vendorID: 0x4444, productID: 0x0009, name: "Fixture Custom Pad",
+                transport: "Bluetooth", usagePage: 0x01, usage: 0x05,
+                serial: "FIX-CUSTOM-1", deviceAddress: nil, locationID: nil)],
+            bluetooth: [
+                bluetoothRecord(address: "BB:11:22:33:44:55", name: "Fixture Custom Pad",
+                                majorClass: 5, minorClass: 0x02),
+                bluetoothRecord(address: "CC:11:22:33:44:55", name: "Fixture Custom Pad",
+                                majorClass: 5, minorClass: 0x02),
+            ]))
+    t.ok(twoIdenticalPads.contains { $0.id == "bluetooth:cc1122334455" },
+         "ambiguous name match never hides a second identical BLE device")
+
+    // A HID serial that is itself a 12-hex Bluetooth address is a known address,
+    // so a same-name IOBluetooth record with a different address is a distinct unit.
+    let disagreeingAddresses = DeviceHardware.buildInventory(
+        displays: [],
+        registry: RegistrySnapshot(
+            hid: [hidRecord(
+                vendorID: 0x4444, productID: 0x0009, name: "Fixture Custom Pad",
+                transport: "Bluetooth", usagePage: 0x01, usage: 0x05,
+                serial: "AA-11-22-33-44-55", deviceAddress: nil, locationID: nil)],
+            bluetooth: [
+                bluetoothRecord(address: "BB:11:22:33:44:55", name: "Fixture Custom Pad",
+                                majorClass: 5, minorClass: 0x02),
+            ]))
+    t.equal(Set(disagreeingAddresses.map(\.id)),
+            Set(["bluetooth:aa1122334455", "bluetooth:bb1122334455"]),
+            "disagreeing serial-as-address and IOBluetooth address keep both rows")
 
     // An alias-only scan that precedes HID discovery adds nothing for a
     // pointing/combo peripheral (Peripheral1 bits 0x20/0x30), so the engine can

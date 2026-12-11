@@ -64,20 +64,25 @@ struct Config: Codable {
     /// Per-device alert choices by stable device ID. A missing key inherits
     /// the device category default (keyboards and pointers on, others off).
     var alertPreferences: [String: Bool] = [:]
+    /// Optional user-assigned labels by stable device ID (e.g. "Monitor 1"),
+    /// rendered as "<label> (<productName>)" when distinct from the product name.
+    var deviceNames: [String: String] = [:]
     var legacyPeripherals: PeripheralsConfig?
 
     init(
         profiles: [SwitchProfile] = [],
         alertPreferences: [String: Bool] = [:],
+        deviceNames: [String: String] = [:],
         legacyPeripherals: PeripheralsConfig? = nil
     ) {
         self.profiles = profiles
         self.alertPreferences = alertPreferences
+        self.deviceNames = deviceNames
         self.legacyPeripherals = legacyPeripherals
     }
 
     private enum CodingKeys: String, CodingKey {
-        case profiles, alertPreferences, peripherals
+        case profiles, alertPreferences, deviceNames, peripherals
     }
 
     init(from decoder: Decoder) throws {
@@ -85,6 +90,8 @@ struct Config: Codable {
         profiles = try container.decodeIfPresent([SwitchProfile].self, forKey: .profiles) ?? []
         alertPreferences = try container.decodeIfPresent(
             [String: Bool].self, forKey: .alertPreferences) ?? [:]
+        deviceNames = try container.decodeIfPresent(
+            [String: String].self, forKey: .deviceNames) ?? [:]
         // A missing or malformed peripherals block leaves the rest usable;
         // each legacy role then reports its own issue instead of failing.
         legacyPeripherals = (try? container.decodeIfPresent(
@@ -95,7 +102,26 @@ struct Config: Codable {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(profiles, forKey: .profiles)
         try container.encode(alertPreferences, forKey: .alertPreferences)
+        if !deviceNames.isEmpty {
+            try container.encode(deviceNames, forKey: .deviceNames)
+        }
         try container.encodeIfPresent(legacyPeripherals, forKey: .peripherals)
+    }
+
+    static func displayName(
+        for id: String,
+        productName: String,
+        customNames: [String: String]
+    ) -> String {
+        guard let raw = customNames[id]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return productName
+        }
+        let trimmedProduct = productName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedProduct.isEmpty || raw.caseInsensitiveCompare(trimmedProduct) == .orderedSame {
+            return raw
+        }
+        return "\(raw) (\(trimmedProduct))"
     }
 
     var peripherals: PeripheralsConfig { legacyPeripherals ?? PeripheralsConfig() }

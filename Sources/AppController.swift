@@ -525,9 +525,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
 
     private func rebuildMenu() {
         menu.removeAllItems()
+        let customNames = config?.deviceNames ?? [:]
 
         if let missing = engine?.confirmedMissingEntries, !missing.isEmpty {
-            for item in Self.disconnectedHeaderItems(for: missing) {
+            for item in Self.disconnectedHeaderItems(for: missing, customNames: customNames) {
                 menu.addItem(item)
             }
             menu.addItem(.separator())
@@ -555,7 +556,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
         let monitors = cachedControls.filter { $0.kind == .displayInput }
         let logitechs = cachedControls.filter { $0.kind == .logitechChannel }
         if let controls = Self.controlsMenu(
-            monitors: monitors, logitechs: logitechs, blockers: blockers, target: self) {
+            monitors: monitors,
+            logitechs: logitechs,
+            blockers: blockers,
+            customNames: customNames,
+            target: self) {
             menu.addItem(controls)
         } else if configError == nil {
             let item = NSMenuItem(title: "No switchable devices detected", action: nil, keyEquivalent: "")
@@ -571,10 +576,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
                 item.isEnabled = false
                 menu.addItem(item)
             }
-            let sorted = engine.devices.values.sorted { $0.name < $1.name }
+            let sorted = engine.devices.values.sorted { left, right in
+                let leftName = Config.displayName(for: left.id, productName: left.name, customNames: customNames)
+                let rightName = Config.displayName(for: right.id, productName: right.name, customNames: customNames)
+                if leftName != rightName { return leftName < rightName }
+                return left.id < right.id
+            }
             for device in sorted {
+                let label = Config.displayName(for: device.id, productName: device.name, customNames: customNames)
                 let present = engine.presentIDs.contains(device.id)
-                let title = present ? device.name : "\(device.name) (missing)"
+                let title = present ? label : "\(label) (missing)"
                 let item = NSMenuItem(
                     title: title,
                     action: #selector(toggleAlert(_:)),
@@ -587,7 +598,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
                     accessibilityDescription: nil) {
                     item.image = image
                 }
-                item.toolTip = "Alert when \(device.name) goes missing"
+                item.toolTip = "Alert when \(label) goes missing"
                 menu.addItem(item)
             }
         } else if configError != nil {
@@ -767,14 +778,32 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
         monitors: [DeviceControl],
         logitechs: [DeviceControl],
         blockers: [String],
+        customNames: [String: String] = [:],
         target: AnyObject?
     ) -> NSMenuItem? {
         guard !monitors.isEmpty || !logitechs.isEmpty else { return nil }
         let item = NSMenuItem(title: "Monitors & Mice", action: nil, keyEquivalent: "")
         let submenu = NSMenu()
         submenu.autoenablesItems = false
-        for control in monitors + logitechs {
-            submenu.addItem(controlItem(control, blockers: blockers, target: target))
+        let orderedMonitors = customNames.isEmpty ? monitors : monitors.sorted { left, right in
+            let leftName = Config.displayName(
+                for: left.device.id, productName: left.device.name, customNames: customNames)
+            let rightName = Config.displayName(
+                for: right.device.id, productName: right.device.name, customNames: customNames)
+            if leftName != rightName { return leftName < rightName }
+            return left.device.id < right.device.id
+        }
+        let orderedLogitechs = customNames.isEmpty ? logitechs : logitechs.sorted { left, right in
+            let leftName = Config.displayName(
+                for: left.device.id, productName: left.device.name, customNames: customNames)
+            let rightName = Config.displayName(
+                for: right.device.id, productName: right.device.name, customNames: customNames)
+            if leftName != rightName { return leftName < rightName }
+            return left.device.id < right.device.id
+        }
+        for control in orderedMonitors + orderedLogitechs {
+            submenu.addItem(controlItem(
+                control, blockers: blockers, customNames: customNames, target: target))
         }
         item.submenu = submenu
         return item
@@ -783,9 +812,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
     static func controlItem(
         _ control: DeviceControl,
         blockers: [String],
+        customNames: [String: String] = [:],
         target: AnyObject?
     ) -> NSMenuItem {
-        let item = NSMenuItem(title: control.device.name, action: nil, keyEquivalent: "")
+        let title = Config.displayName(
+            for: control.device.id, productName: control.device.name, customNames: customNames)
+        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
         let submenu = NSMenu()
         submenu.autoenablesItems = false
         for choice in control.choices {
@@ -872,6 +904,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
 
     static func disconnectedHeaderItems(
         for entries: [(id: String, name: String, since: Date)],
+        customNames: [String: String] = [:],
         timeZone: TimeZone = .current
     ) -> [NSMenuItem] {
         let formatter = DateFormatter()
@@ -879,7 +912,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
         formatter.timeZone = timeZone
         let font = NSFont.systemFont(ofSize: NSFont.menuFont(ofSize: 0).pointSize, weight: .semibold)
         return entries.map { entry in
-            let text = "⚠ Disconnected: \(entry.name) (since \(formatter.string(from: entry.since)))"
+            let label = Config.displayName(
+                for: entry.id, productName: entry.name, customNames: customNames)
+            let text = "⚠ Disconnected: \(label) (since \(formatter.string(from: entry.since)))"
             let item = NSMenuItem(title: text, action: nil, keyEquivalent: "")
             item.attributedTitle = NSAttributedString(
                 string: text,
