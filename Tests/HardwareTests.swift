@@ -103,12 +103,13 @@ private func hidppProbe(
     name: String = "MX Master 3",
     category: DeviceCategory = .pointer,
     hosts: Int? = 3,
-    current: Int? = 2
+    current: Int? = 2,
+    error: String? = nil
 ) -> HIDPPProbe {
     HIDPPProbe(
         deviceID: id, name: name, category: category,
         vendorID: 0x046D, productID: 0xB023,
-        hosts: hosts, currentOneBased: current, error: nil)
+        hosts: hosts, currentOneBased: current, error: error)
 }
 
 func runHardwareTests() throws -> Int {
@@ -874,6 +875,20 @@ private func testControls(_ t: inout TestReporter) throws {
     } catch {
         t.ok(true, "controls() reports a total scan failure")
     }
+
+    // A failed HID++ probe for a detected mouse is remembered by device ID,
+    // so preflight can name the real error instead of a bare "not found".
+    let probeErrorHardware = DeviceHardware(sources: .init(
+        hidppProbes: {
+            [hidppProbe("bluetooth:aabbccddeeff", hosts: nil, current: nil,
+                        error: "kIOReturnNotPermitted: HID access denied")]
+        }
+    ))
+    let failedScan = try probeErrorHardware.controlScan()
+    t.equal(failedScan.problems["bluetooth:aabbccddeeff"],
+            "kIOReturnNotPermitted: HID access denied",
+            "a failed HID++ probe error rides with its scan for preflight")
+    t.ok(failedScan.controls.isEmpty, "a failed probe yields no mouse control")
 }
 
 // MARK: - Apply

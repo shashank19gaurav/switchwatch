@@ -1,11 +1,23 @@
 import Foundation
 
+/// One controls scan: the controls found plus, keyed by device ID, why a
+/// detected device produced none (e.g. a failed HID++ probe). The two travel
+/// together so a preflight report describes its own scan, never another's.
+struct ControlScan {
+    var controls: [DeviceControl] = []
+    var problems: [String: String] = [:]
+}
+
 /// Hardware seam for the generic executor. The live `DeviceHardware` (owned
 /// by Headless) discovers inventory and controls and applies one bounded
 /// step; tests inject fakes instead.
 protocol DeviceHardwareType {
-    func controls() throws -> [DeviceControl]
+    func controlScan() throws -> ControlScan
     func apply(_ step: SwitchStep) throws
+}
+
+extension DeviceHardwareType {
+    func controls() throws -> [DeviceControl] { try controlScan().controls }
 }
 
 enum StepStatus: Equatable {
@@ -118,9 +130,9 @@ struct ProfileExecutor {
             return report
         }
 
-        let controls: [DeviceControl]
+        let scan: ControlScan
         do {
-            controls = try hardware.controls()
+            scan = try hardware.controlScan()
         } catch {
             report.steps.append(.init(
                 title: "Preflight",
@@ -128,6 +140,7 @@ struct ProfileExecutor {
                 detail: "Control scan failed: \(AppText.describe(error)). Nothing was written."))
             return report
         }
+        let controls = scan.controls
 
         // Resolve every step against the same fresh snapshot.
         struct Resolved {
@@ -151,10 +164,14 @@ struct ProfileExecutor {
                 $0.device.id == step.deviceID && $0.kind == step.kind
             }
             if matches.isEmpty {
+                let problem = scan.problems[step.deviceID]
+                let detail = "\(label(step.deviceID)) (\(step.kind.rawValue)) was not found among detected controls"
+                    + (problem.map { ": \($0)" } ?? ".")
+                    + " Nothing was written."
                 report.steps.append(.init(
                     title: "Preflight",
                     status: .failed,
-                    detail: "\(label(step.deviceID)) (\(step.kind.rawValue)) was not found among detected controls. Nothing was written."))
+                    detail: detail))
                 return report
             }
             if matches.count > 1 {
