@@ -192,16 +192,46 @@ struct DisplayControlProbe: Codable, Equatable {
     /// parent then reuses the cached inputs even if the current-input read
     /// failed (which is reported in `error`, never swallowed).
     var usedCachedInputs = false
+
+    // Custom decode so an older helper (which never emits the flag) still
+    // decodes in a newer parent; encoding stays synthesized.
+    private enum CodingKeys: String, CodingKey {
+        case identity, capabilities, current, error, usedCachedInputs
+    }
+
+    init(
+        identity: DisplayIdentity,
+        capabilities: String?,
+        current: UInt16?,
+        error: String?,
+        usedCachedInputs: Bool = false
+    ) {
+        self.identity = identity
+        self.capabilities = capabilities
+        self.current = current
+        self.error = error
+        self.usedCachedInputs = usedCachedInputs
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        identity = try container.decode(DisplayIdentity.self, forKey: .identity)
+        capabilities = try container.decodeIfPresent(String.self, forKey: .capabilities)
+        current = try container.decodeIfPresent(UInt16.self, forKey: .current)
+        error = try container.decodeIfPresent(String.self, forKey: .error)
+        usedCachedInputs = try container.decodeIfPresent(Bool.self, forKey: .usedCachedInputs) ?? false
+    }
 }
 
 /// Parent-side cache of successfully parsed display capabilities. Reading a
 /// capabilities string costs ~1.2s per monitor over DDC, but its `vcp(60(...))`
-/// input list is static for a given physical connection, so a later scan sends
-/// the confirmed inputs to the helper, which re-reads its own fresh inventory
-/// and skips the capabilities read only for a unique exact identity match.
-/// Only confirmed parses are cached — a fallback choice list is never stored
-/// as if it were the display's own. Presence, current input and target
-/// matching are always re-read fresh each scan.
+/// input list belongs to the monitor's firmware, so a later scan sends the
+/// confirmed inputs to the helper, which re-reads its own fresh inventory and
+/// skips the read only for the same EDID identity (serial + vendor + product
+/// + serialNumber). Reconnects get new registry IDs, so `fallback`/`builtin`/
+/// `name`/`audioUID` are deliberately not part of the match — otherwise the
+/// cache would miss exactly after a switch away and back. Only confirmed
+/// parses are cached; presence, current input and target matching stay fresh.
 final class DisplayCapabilityCache {
     private struct Entry: Equatable {
         let identity: DisplayIdentity
@@ -228,11 +258,25 @@ final class DisplayCapabilityCache {
     }
 }
 
-/// One cached display from the parent: the exact identity it was parsed from
-/// plus the confirmed `vcp(60(...))` inputs. Sent as JSON to the helper.
+/// One cached display from the parent: the EDID identity it was parsed from
+/// plus the confirmed `vcp(60(...))` inputs. Sent as JSON to the helper,
+/// which matches on the EDID fields only (see `canReuseCachedInputs`).
 struct CachedDisplayInputs: Codable, Equatable {
     let identity: DisplayIdentity
     let inputs: [Int]
+}
+
+extension DisplayIdentity {
+    /// EDID-born fields identifying the physical panel/firmware. Excludes
+    /// `fallback` (a per-connection registry ID), `builtin`, `name` and
+    /// `audioUID`, which can change across a reconnect without changing the
+    /// monitor's supported inputs.
+    func matchesEDIDIdentity(_ other: DisplayIdentity) -> Bool {
+        serial == other.serial
+            && vendorID == other.vendorID
+            && productID == other.productID
+            && serialNumber == other.serialNumber
+    }
 }
 
 // MARK: - DeviceHardware
@@ -619,9 +663,13 @@ struct DeviceHardware: DeviceHardwareType {
 
     private func makeDisplayControls() throws -> [DeviceControl] {
         let cache = capabilityCache
+        // One snapshot per scan: the same dictionary goes to the helper and
+        // is looked up for skipped probes. A second scan landing in between
+        // (menu refresh vs. preflight) can then never drop this scan's inputs.
+        let sent = cache.snapshot()
         let probes: [DisplayControlProbe]
         do {
-            probes = try sources.displayProbes(cache.snapshot())
+            probes = try sources.displayProbes(sent)
         } catch {
             // Capability/current discovery failed. The display list itself may
             // still work; fallback choices keep the input modes selectable.
@@ -641,13 +689,13 @@ struct DeviceHardware: DeviceHardwareType {
                 .trimmingCharacters(in: .whitespacesAndNewlines), !serial.isEmpty else {
                 return nil
             }
-            // The helper flags a skipped read (exact unique identity match);
-            // reuse the cached inputs then, even if reading the current
-            // input failed and landed in `error`.
+            // The helper flags a skipped read (unique EDID match); reuse the
+            // inputs sent in this scan's snapshot then, even if reading the
+            // current input failed and landed in `error`.
             let supported: [Int]
             if probe.usedCachedInputs,
-               let cached = cache.snapshot()[serial],
-               cached.identity == probe.identity {
+               let cached = sent[serial],
+               cached.identity.matchesEDIDIdentity(probe.identity) {
                 supported = cached.inputs
             } else if let parsed = probe.capabilities
                 .flatMap(DDC.inputValues(fromCapabilities:)), !parsed.isEmpty {
@@ -863,25 +911,28 @@ struct DeviceHardware: DeviceHardwareType {
         }
     }
 
-    /// Probes every display the helper just found. A cached entry skips the
-    /// capabilities read only when this fresh inventory contains exactly one
-    /// display with that serial and its full identity matches the cached one;
-    /// a reconnect or duplicate serial falls back to a fresh read. Current
-    /// input is read (and reported) the same way on both paths.
     /// Whether the helper may skip the capabilities read for `identity`: the
     /// cached entry exists, its serial is unique in the fresh inventory, and
-    /// the full identity matches the connection it was parsed from.
+    /// the EDID identity matches the panel it was parsed from. Matching on
+    /// EDID fields (not the per-connection registry `fallback`) keeps the
+    /// cache warm across a switch away and back.
     static func canReuseCachedInputs(
         identity: DisplayIdentity,
         in freshIdentities: [DisplayIdentity],
         cached: [String: CachedDisplayInputs]
     ) -> Bool {
         guard let serial = identity.serial, !serial.isEmpty,
-              freshIdentities.filter({ $0.serial == serial }).count == 1 else {
+              freshIdentities.filter({ $0.serial == serial }).count == 1,
+              let entry = cached[serial] else {
             return false
         }
-        return cached[serial]?.identity == identity
+        return entry.identity.matchesEDIDIdentity(identity)
     }
+
+    /// Probes every display the helper just found. A cached entry skips the
+    /// capabilities read only per `canReuseCachedInputs`; anything else falls
+    /// back to a fresh read. Current input is read (and reported) the same
+    /// way on both paths.
 
     static func displayControlProbes(
         cached: [String: CachedDisplayInputs]

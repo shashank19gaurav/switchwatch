@@ -957,17 +957,24 @@ private func testControls(_ t: inout TestReporter) throws {
     t.ok(failedCaps.capabilityCache.snapshot().isEmpty,
          "a failed read is never cached as confirmed")
 
-    // The helper's reuse gate, against its own fresh inventory: an exact
-    // unique match may skip; a reconnect (same serial, new connection) or a
-    // duplicate serial must re-read.
+    // The helper's reuse gate, against its own fresh inventory, matches on
+    // EDID fields only: a reconnect (new registry fallback, same panel)
+    // still reuses, a different EDID product/serialNumber re-reads, and a
+    // duplicate serial re-reads.
     let helperCache = ["M1": CachedDisplayInputs(identity: panelA, inputs: [15, 17, 27])]
+    let otherPanel = identity(serial: "M2", name: "Right", fallback: "reg-2")
     t.ok(DeviceHardware.canReuseCachedInputs(
-        identity: panelA, in: [panelA, writable], cached: helperCache),
+        identity: panelA, in: [panelA, otherPanel], cached: helperCache),
          "an exact unique match may reuse cached inputs")
     let reconnectedPanel = identity(serial: "M1", name: "Left", fallback: "reg-99")
-    t.ok(!DeviceHardware.canReuseCachedInputs(
+    t.ok(DeviceHardware.canReuseCachedInputs(
         identity: reconnectedPanel, in: [reconnectedPanel], cached: helperCache),
-         "a reconnect with the same serial must re-read capabilities")
+         "a reconnect (new registry ID, same EDID) still reuses cached inputs")
+    let differentPanel = identity(serial: "M1", name: "Left", fallback: "reg-1",
+                                  vendorID: 4268, productID: 9999, serialNumber: 7)
+    t.ok(!DeviceHardware.canReuseCachedInputs(
+        identity: differentPanel, in: [differentPanel], cached: helperCache),
+         "a different EDID identity must re-read capabilities")
     t.ok(!DeviceHardware.canReuseCachedInputs(
         identity: panelA, in: [panelA, panelA], cached: helperCache),
          "a duplicate serial must re-read capabilities")
