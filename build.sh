@@ -112,9 +112,11 @@ if ! printf '%s\n' "$BUILD_INFO" | grep -q "minos 13.0"; then
     exit 1
 fi
 
-# Ad-hoc by default. Set CODESIGN_IDENTITY to a personal/Developer ID identity
-# to keep the same code identity (and its TCC grants) across rebuilds.
-IDENTITY="${CODESIGN_IDENTITY:--}"
+# Ad-hoc by default. Set CODESIGN_IDENTITY (or the repo-local git config
+# switchwatch.codesignIdentity) to a personal/Developer ID identity to keep
+# the same code identity (and its TCC grants) across rebuilds.
+IDENTITY="${CODESIGN_IDENTITY:-$(git config --local --get switchwatch.codesignIdentity 2>/dev/null || true)}"
+IDENTITY="${IDENTITY:--}"
 codesign --force --sign "$IDENTITY" "$APP"
 codesign --verify --strict "$APP"
 
