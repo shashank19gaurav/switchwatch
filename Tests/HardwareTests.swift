@@ -92,10 +92,12 @@ private func displayProbe(
     _ identity: DisplayIdentity,
     capabilities: String? = nil,
     current: UInt16? = nil,
-    error: String? = nil
+    error: String? = nil,
+    usedCachedInputs: Bool = false
 ) -> DisplayControlProbe {
     DisplayControlProbe(
-        identity: identity, capabilities: capabilities, current: current, error: error)
+        identity: identity, capabilities: capabilities, current: current,
+        error: error, usedCachedInputs: usedCachedInputs)
 }
 
 private func hidppProbe(
@@ -771,10 +773,11 @@ private func testInventoryNoise(_ t: inout TestReporter) {
 // MARK: - Controls
 
 private func testControls(_ t: inout TestReporter) throws {
-    let writable = identity(serial: "M1", name: "Left", fallback: "reg-1")
+    let writable = identity(serial: "M1", name: "Left", fallback: "reg-1",
+                            vendorID: 4268, productID: 4660, serialNumber: 111)
     let inventoryOnly = identity(name: "Unknown", fallback: "reg-2")
 
-    let direct = DeviceHardware(sources: .init(displayProbes: {
+    let direct = DeviceHardware(sources: .init(displayProbes: { _ in
         [
             displayProbe(writable, capabilities: "vcp(60(0F 11 1B))", current: 0x111B),
             displayProbe(inventoryOnly),
@@ -788,7 +791,7 @@ private func testControls(_ t: inout TestReporter) throws {
             "capability values provide the choices")
     t.equal(controls.first?.choices.last?.name, "USB-C", "input names are human-readable")
 
-    let fallback = try DeviceHardware(sources: .init(displayProbes: {
+    let fallback = try DeviceHardware(sources: .init(displayProbes: { _ in
         [displayProbe(writable, capabilities: nil, current: 0x1112)]
     })).controls()
     t.equal(fallback.first?.choices.map(\.value), [27, 17, 18, 15, 16],
@@ -798,7 +801,7 @@ private func testControls(_ t: inout TestReporter) throws {
          "the current value is part of the fallback choices")
 
     let totalFailure = try DeviceHardware(sources: .init(
-        displayProbes: { [displayProbe(writable, capabilities: nil, current: nil)] }
+        displayProbes: { _ in [displayProbe(writable, capabilities: nil, current: nil)] }
     )).controls()
     t.equal(totalFailure.first?.choices.map(\.value), [27, 17, 18, 15, 16],
             "a failed probe still preserves the standard input modes")
@@ -806,14 +809,14 @@ private func testControls(_ t: inout TestReporter) throws {
 
     let probeFails = DeviceHardware(sources: .init(
         displays: { [writable] },
-        displayProbes: { throw HardwareTestError() }
+        displayProbes: { _ in throw HardwareTestError() }
     ))
     let fallbackControls = try probeFails.controls()
     t.equal(fallbackControls.count, 1, "a failed probe scan falls back to the display list")
     t.equal(fallbackControls.first?.choices.map(\.value), [27, 17, 18, 15, 16],
             "the fallback control still offers the standard modes")
 
-    let duplicateProbes = try DeviceHardware(sources: .init(displayProbes: {
+    let duplicateProbes = try DeviceHardware(sources: .init(displayProbes: { _ in
         [displayProbe(writable), displayProbe(writable, current: 27)]
     })).controls()
     t.ok(duplicateProbes.isEmpty, "a duplicate display target is dropped, not guessed")
@@ -852,7 +855,7 @@ private func testControls(_ t: inout TestReporter) throws {
     t.ok(invalidHosts.isEmpty, "zero, out-of-range and missing host data are skipped")
 
     let hidFails = DeviceHardware(sources: .init(
-        displayProbes: { [displayProbe(writable)] },
+        displayProbes: { _ in [displayProbe(writable)] },
         hidppProbes: { throw HardwareTestError() }
     ))
     t.equal(try hidFails.controls().count, 1,
@@ -866,7 +869,7 @@ private func testControls(_ t: inout TestReporter) throws {
 
     let bothFail = DeviceHardware(sources: .init(
         displays: { throw HardwareTestError() },
-        displayProbes: { throw HardwareTestError() },
+        displayProbes: { _ in throw HardwareTestError() },
         hidppProbes: { throw HardwareTestError() }
     ))
     do {
@@ -889,6 +892,100 @@ private func testControls(_ t: inout TestReporter) throws {
             "kIOReturnNotPermitted: HID access denied",
             "a failed HID++ probe error rides with its scan for preflight")
     t.ok(failedScan.controls.isEmpty, "a failed probe yields no mouse control")
+
+    // Capability cache: only a confirmed parse is stored, keyed by the exact
+    // identity it came from. The helper re-checks that identity against its
+    // own fresh inventory before skipping a read. Reuse needs the full EDID
+    // fingerprint (vendor/product/serialNumber), not just a matching serial.
+    let cached = DisplayCapabilityCache()
+    let panelA = identity(serial: "M1", name: "Left", fallback: "reg-1",
+                          vendorID: 4268, productID: 4660, serialNumber: 111)
+    t.ok(cached.snapshot().isEmpty, "nothing is reusable before a parse")
+    cached.store(identity: panelA, inputs: [15, 17, 27])
+    t.equal(cached.snapshot()["M1"]?.inputs, [15, 17, 27],
+            "a confirmed parse is stored with its identity")
+    t.equal(cached.snapshot()["M1"]?.identity, panelA,
+            "the stored identity is the exact connection parsed")
+
+    // End to end: the second scan of the same hardware sends the confirmed
+    // entry to the probe source; a skipped read keeps fresh current input.
+    var seenCached: [[String: CachedDisplayInputs]] = []
+    let cachingHardware = DeviceHardware(sources: .init(
+        displays: { [writable] },
+        displayProbes: { sent in
+            seenCached.append(sent)
+            if sent["M1"] != nil {
+                return [displayProbe(writable, capabilities: nil, current: 0x1111,
+                                      usedCachedInputs: true)]
+            }
+            return [displayProbe(writable, capabilities: "vcp(60(0F 11 1B))", current: 0x111B)]
+        }))
+    _ = try cachingHardware.controls()
+    let second = try cachingHardware.controls()
+    t.equal(seenCached.last?["M1"]?.inputs, [15, 17, 27],
+            "the second scan sends confirmed inputs to the probe")
+    t.equal(second.first?.choices.map(\.value), [15, 17, 27],
+            "a cache hit keeps the confirmed choices")
+    t.equal(second.first?.current, 17, "current input stays fresh on a cache hit")
+
+    // A cache hit whose current-input read failed reports the error and
+    // keeps the confirmed choices (never a swallowed read).
+    let failingCurrent = DeviceHardware(sources: .init(
+        displays: { [writable] },
+        displayProbes: { sent in
+            if sent["M1"] != nil {
+                return [displayProbe(writable, capabilities: nil, current: nil,
+                                      error: "current input: no reply",
+                                      usedCachedInputs: true)]
+            }
+            return [displayProbe(writable, capabilities: "vcp(60(0F 11 1B))", current: 0x111B)]
+        }))
+    _ = try failingCurrent.controls()
+    let failedCurrent = try failingCurrent.controls()
+    t.equal(failedCurrent.first?.choices.map(\.value), [15, 17, 27],
+            "a failed current read on a hit keeps confirmed choices")
+    t.equal(failedCurrent.first?.current, nil,
+            "a failed current read on a hit stays unknown, not swallowed")
+
+    // A failed capabilities read keeps the standard fallback and caches nothing.
+    let failedCaps = DeviceHardware(sources: .init(
+        displays: { [writable] },
+        displayProbes: { _ in
+            [displayProbe(writable, capabilities: nil, current: 0x111B,
+                          error: "capabilities: no reply")]
+        }))
+    let failedControls = try failedCaps.controls()
+    t.equal(failedControls.first?.choices.map(\.value), [27, 17, 18, 15, 16],
+            "a failed capabilities read falls back to standard inputs")
+    t.ok(failedCaps.capabilityCache.snapshot().isEmpty,
+         "a failed read is never cached as confirmed")
+
+    // The helper's reuse gate, against its own fresh inventory, matches on
+    // EDID fields only: a reconnect (new registry fallback, same panel)
+    // still reuses, a different EDID product/serialNumber re-reads, and a
+    // duplicate serial re-reads.
+    let helperCache = ["M1": CachedDisplayInputs(identity: panelA, inputs: [15, 17, 27])]
+    let otherPanel = identity(serial: "M2", name: "Right", fallback: "reg-2")
+    t.ok(DeviceHardware.canReuseCachedInputs(
+        identity: panelA, in: [panelA, otherPanel], cached: helperCache),
+         "an exact unique match may reuse cached inputs")
+    let reconnectedPanel = identity(serial: "M1", name: "Left", fallback: "reg-99",
+                                    vendorID: 4268, productID: 4660, serialNumber: 111)
+    t.ok(DeviceHardware.canReuseCachedInputs(
+        identity: reconnectedPanel, in: [reconnectedPanel], cached: helperCache),
+         "a reconnect (new registry ID, same EDID) still reuses cached inputs")
+    let differentPanel = identity(serial: "M1", name: "Left", fallback: "reg-1",
+                                  vendorID: 4268, productID: 9999, serialNumber: 7)
+    t.ok(!DeviceHardware.canReuseCachedInputs(
+        identity: differentPanel, in: [differentPanel], cached: helperCache),
+         "a different EDID identity must re-read capabilities")
+    let incompletePanel = identity(serial: "M1", name: "Left", fallback: "reg-1")
+    t.ok(!DeviceHardware.canReuseCachedInputs(
+        identity: incompletePanel, in: [incompletePanel], cached: helperCache),
+         "missing EDID fields are not proof of the same panel")
+    t.ok(!DeviceHardware.canReuseCachedInputs(
+        identity: panelA, in: [panelA, panelA], cached: helperCache),
+         "a duplicate serial must re-read capabilities")
 }
 
 // MARK: - Apply

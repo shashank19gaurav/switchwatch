@@ -187,6 +187,94 @@ struct DisplayControlProbe: Codable, Equatable {
     let capabilities: String?
     let current: UInt16?
     let error: String?
+    /// True when the helper skipped the capabilities read because the
+    /// parent's confirmed entry matched its fresh inventory exactly. The
+    /// parent then reuses the cached inputs even if the current-input read
+    /// failed (which is reported in `error`, never swallowed).
+    var usedCachedInputs = false
+
+    // Custom decode so an older helper (which never emits the flag) still
+    // decodes in a newer parent; encoding stays synthesized.
+    private enum CodingKeys: String, CodingKey {
+        case identity, capabilities, current, error, usedCachedInputs
+    }
+
+    init(
+        identity: DisplayIdentity,
+        capabilities: String?,
+        current: UInt16?,
+        error: String?,
+        usedCachedInputs: Bool = false
+    ) {
+        self.identity = identity
+        self.capabilities = capabilities
+        self.current = current
+        self.error = error
+        self.usedCachedInputs = usedCachedInputs
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        identity = try container.decode(DisplayIdentity.self, forKey: .identity)
+        capabilities = try container.decodeIfPresent(String.self, forKey: .capabilities)
+        current = try container.decodeIfPresent(UInt16.self, forKey: .current)
+        error = try container.decodeIfPresent(String.self, forKey: .error)
+        usedCachedInputs = try container.decodeIfPresent(Bool.self, forKey: .usedCachedInputs) ?? false
+    }
+}
+
+/// Parent-side cache of successfully parsed display capabilities. Reading a
+/// capabilities string costs ~1.2s per monitor over DDC, but its `vcp(60(...))`
+/// input list belongs to the monitor's firmware, so a later scan sends the
+/// confirmed inputs to the helper, which re-reads its own fresh inventory and
+/// skips the read only for the same EDID fingerprint (see
+/// `matchesEDIDIdentity`). Reconnects get new registry IDs, so `fallback`/
+/// `builtin`/`name`/`audioUID` are deliberately not part of the match.
+/// Only confirmed parses are cached; presence, current input and target
+/// matching stay fresh.
+final class DisplayCapabilityCache {
+    private let lock = NSLock()
+    private var entries: [String: CachedDisplayInputs] = [:]
+
+    /// Every confirmed entry, keyed by serial, to hand to the helper. The
+    /// helper (not the parent's older snapshot) decides reuse against the
+    /// inventory it just read, so a reconnect in between cannot skip a read
+    /// for a different panel.
+    func snapshot() -> [String: CachedDisplayInputs] {
+        lock.lock(); defer { lock.unlock() }
+        return entries
+    }
+
+    func store(identity: DisplayIdentity, inputs: [Int]) {
+        guard let serial = identity.serial, !serial.isEmpty else { return }
+        lock.lock(); defer { lock.unlock() }
+        entries[serial] = CachedDisplayInputs(identity: identity, inputs: inputs)
+    }
+}
+
+/// One cached display from the parent: the EDID identity it was parsed from
+/// plus the confirmed `vcp(60(...))` inputs. Sent as JSON to the helper,
+/// which matches on the EDID fields only (see `canReuseCachedInputs`).
+struct CachedDisplayInputs: Codable, Equatable {
+    let identity: DisplayIdentity
+    let inputs: [Int]
+}
+
+extension DisplayIdentity {
+    /// Strong EDID fingerprint: serial + vendor + product + numeric serial,
+    /// all present. Missing optional fields never count as proof of the
+    /// same panel — two different monitors that both fail to report a
+    /// serialNumber would otherwise compare equal. Excludes `fallback`
+    /// (a per-connection registry ID), `builtin`, `name` and `audioUID`.
+    func matchesEDIDIdentity(_ other: DisplayIdentity) -> Bool {
+        guard let serial, !serial.isEmpty, serial == other.serial,
+              let vendorID, vendorID == other.vendorID,
+              let productID, productID == other.productID,
+              let serialNumber, serialNumber == other.serialNumber else {
+            return false
+        }
+        return true
+    }
 }
 
 // MARK: - DeviceHardware
@@ -196,7 +284,7 @@ struct DeviceHardware: DeviceHardwareType {
         var registry: () throws -> RegistrySnapshot = { RegistrySnapshot() }
         var displays: () throws -> [DisplayIdentity] = { [] }
         var cgDisplays: () -> [DisplayIdentity] = { [] }
-        var displayProbes: () throws -> [DisplayControlProbe] = { [] }
+        var displayProbes: (_ cached: [String: CachedDisplayInputs]) throws -> [DisplayControlProbe] = { _ in [] }
         var hidppProbes: () throws -> [HIDPPProbe] = { [] }
         var setDisplayInput: (String, UInt8) throws -> Void = { _, _ in }
         var setLogitechChannel: (String, Int) throws -> Void = { _, _ in }
@@ -208,12 +296,16 @@ struct DeviceHardware: DeviceHardwareType {
                 registry: { try liveRegistry() },
                 displays: { try ddc.displayIdentities() },
                 cgDisplays: { liveCGDisplays() },
-                displayProbes: { try ddc.controlProbes() },
+                displayProbes: { try ddc.controlProbes(cached: $0) },
                 hidppProbes: { try hidpp.controls() },
                 setDisplayInput: { try ddc.setInput(serial: $0, input: $1) },
                 setLogitechChannel: { try hidpp.setChannel(deviceID: $0, channel: $1) })
         }
     }
+
+    /// Shared across scans of one app instance; the bounded helper process
+    /// exits per call, so the cache must live in the parent.
+    let capabilityCache = DisplayCapabilityCache()
 
     private let sources: Sources
 
@@ -568,9 +660,14 @@ struct DeviceHardware: DeviceHardwareType {
     }
 
     private func makeDisplayControls() throws -> [DeviceControl] {
+        let cache = capabilityCache
+        // One snapshot per scan: the same dictionary goes to the helper and
+        // is looked up for skipped probes. A second scan landing in between
+        // (menu refresh vs. preflight) can then never drop this scan's inputs.
+        let sent = cache.snapshot()
         let probes: [DisplayControlProbe]
         do {
-            probes = try sources.displayProbes()
+            probes = try sources.displayProbes(sent)
         } catch {
             // Capability/current discovery failed. The display list itself may
             // still work; fallback choices keep the input modes selectable.
@@ -590,8 +687,21 @@ struct DeviceHardware: DeviceHardwareType {
                 .trimmingCharacters(in: .whitespacesAndNewlines), !serial.isEmpty else {
                 return nil
             }
-            let supported = probe.capabilities
-                .flatMap(DDC.inputValues(fromCapabilities:)) ?? []
+            // The helper flags a skipped read (unique EDID match); reuse the
+            // inputs sent in this scan's snapshot then, even if reading the
+            // current input failed and landed in `error`.
+            let supported: [Int]
+            if probe.usedCachedInputs,
+               let cached = sent[serial],
+               cached.identity.matchesEDIDIdentity(probe.identity) {
+                supported = cached.inputs
+            } else if let parsed = probe.capabilities
+                .flatMap(DDC.inputValues(fromCapabilities:)), !parsed.isEmpty {
+                supported = parsed
+                cache.store(identity: probe.identity, inputs: parsed)
+            } else {
+                supported = []
+            }
             let current = probe.current.map { Int(DDC.currentInput($0)) }
             return DeviceControl(
                 device: DeskDevice(
@@ -745,7 +855,16 @@ struct DeviceHardware: DeviceHardwareType {
             }
         case "--hardware-controls" where arguments.count == 1:
             return runChild {
-                try writeJSON(displayControlProbes())
+                try writeJSON(displayControlProbes(cached: [:]))
+            }
+        case "--hardware-controls-cached" where arguments.count == 2:
+            guard let data = arguments[1].data(using: .utf8),
+                  let cached = try? JSONDecoder().decode(
+                    [String: CachedDisplayInputs].self, from: data) else {
+                return childUsage()
+            }
+            return runChild {
+                try writeJSON(displayControlProbes(cached: cached))
             }
         case "--hardware-hidpp-controls" where arguments.count == 1:
             return runChild {
@@ -790,7 +909,32 @@ struct DeviceHardware: DeviceHardwareType {
         }
     }
 
-    static func displayControlProbes() throws -> [DisplayControlProbe] {
+    /// Whether the helper may skip the capabilities read for `identity`: the
+    /// cached entry exists, its serial is unique in the fresh inventory, and
+    /// the EDID identity matches the panel it was parsed from. Matching on
+    /// EDID fields (not the per-connection registry `fallback`) keeps the
+    /// cache warm across a switch away and back.
+    static func canReuseCachedInputs(
+        identity: DisplayIdentity,
+        in freshIdentities: [DisplayIdentity],
+        cached: [String: CachedDisplayInputs]
+    ) -> Bool {
+        guard let serial = identity.serial, !serial.isEmpty,
+              freshIdentities.filter({ $0.serial == serial }).count == 1,
+              let entry = cached[serial] else {
+            return false
+        }
+        return entry.identity.matchesEDIDIdentity(identity)
+    }
+
+    /// Probes every display the helper just found. A cached entry skips the
+    /// capabilities read only per `canReuseCachedInputs`; anything else falls
+    /// back to a fresh read. Current input is read (and reported) the same
+    /// way on both paths.
+
+    static func displayControlProbes(
+        cached: [String: CachedDisplayInputs]
+    ) throws -> [DisplayControlProbe] {
         let identities = try DDC.displayIdentities()
         return identities.map { identity in
             guard let serial = identity.serial, !serial.isEmpty else {
@@ -800,10 +944,14 @@ struct DeviceHardware: DeviceHardwareType {
             var capabilities: String?
             var current: UInt16?
             var errors: [String] = []
-            do {
-                capabilities = try DDC.capabilities(serial: serial)
-            } catch {
-                errors.append("capabilities: \(AppText.describe(error))")
+            let reusable = canReuseCachedInputs(
+                identity: identity, in: identities, cached: cached)
+            if !reusable {
+                do {
+                    capabilities = try DDC.capabilities(serial: serial, expected: identity)
+                } catch {
+                    errors.append("capabilities: \(AppText.describe(error))")
+                }
             }
             do {
                 current = try DDC.readInput(serial: serial)
@@ -814,7 +962,8 @@ struct DeviceHardware: DeviceHardwareType {
                 identity: identity,
                 capabilities: capabilities,
                 current: current,
-                error: errors.isEmpty ? nil : errors.joined(separator: "; "))
+                error: errors.isEmpty ? nil : errors.joined(separator: "; "),
+                usedCachedInputs: reusable)
         }
     }
 
