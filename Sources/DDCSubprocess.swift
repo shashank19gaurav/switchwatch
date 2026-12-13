@@ -34,8 +34,20 @@ struct DDCService {
 
     /// Capability and current-input probes for every display. Per-display
     /// failures are carried in each record; only a failed scan throws.
-    func controlProbes() throws -> [DisplayControlProbe] {
-        let output = try read(["--hardware-controls"])
+    /// `cached` (serial → confirmed entry) is sent as JSON so the helper can
+    /// skip the slow capabilities re-read only for an exact unique match in
+    /// the inventory it just read itself.
+    func controlProbes(cached: [String: CachedDisplayInputs] = [:]) throws -> [DisplayControlProbe] {
+        let output: String
+        if cached.isEmpty {
+            output = try read(["--hardware-controls"])
+        } else {
+            guard let data = try? JSONEncoder().encode(cached),
+                  let argument = String(data: data, encoding: .utf8) else {
+                throw DDCServiceError.childFailed("Could not encode cached display inputs")
+            }
+            output = try read(["--hardware-controls-cached", argument])
+        }
         return try decode([DisplayControlProbe].self, from: output, context: "display controls")
     }
 
