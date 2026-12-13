@@ -1,8 +1,25 @@
 import AppKit
 import Foundation
+import IOKit.hid
 import os
 import ServiceManagement
 import UserNotifications
+
+/// Effective Input Monitoring access for HID++ mouse switching. macOS reports
+/// the current grant, not whether an earlier grant went stale after a rebuild.
+enum InputMonitoringAccess: Equatable {
+    case granted, denied, unknown
+
+    static func current() -> InputMonitoringAccess {
+        switch IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) {
+        case kIOHIDAccessTypeGranted: return .granted
+        case kIOHIDAccessTypeDenied: return .denied
+        default: return .unknown
+        }
+    }
+
+    var needsAttention: Bool { self != .granted }
+}
 
 final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotificationCenterDelegate {
     private static let notificationLog = Logger(
@@ -42,6 +59,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
     private weak var notificationsItem: NSMenuItem?
     private var loginError: String?
     private var blockerPresenter: ((String) -> Void)?
+    /// Seam for tests; production reads the live TCC grant each menu build.
+    var inputMonitoringAccessProvider: () -> InputMonitoringAccess = { InputMonitoringAccess.current() }
 
     override init() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -672,6 +691,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
             menu.addItem(item)
         }
 
+        // A profile that switches a mouse needs Input Monitoring; without it
+        // the channel probe finds nothing and preflight stops the whole run.
+        // Display-only profiles never see this row.
+        if Self.needsInputMonitoringWarning(profiles: config?.profiles ?? [], access: inputMonitoringAccessProvider()) {
+            let item = NSMenuItem(
+                title: "Mouse switching: check Input Monitoring…",
+                action: #selector(showInputMonitoringHelp),
+                keyEquivalent: "")
+            item.target = self
+            menu.addItem(item)
+        }
+
         // 2. Every scannable control grouped under one "Monitors & Mice"
         // menu, immediately below the switches.
         menu.addItem(.separator())
@@ -1096,6 +1127,46 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
     @objc private func openNotificationSettings() {
         guard let url = Self.notificationSettingsURL(bundleID: Bundle.main.bundleIdentifier) else { return }
         NSWorkspace.shared.open(url)
+    }
+
+    /// The Input Monitoring pane in System Settings > Privacy & Security.
+    static func inputMonitoringSettingsURL() -> URL? {
+        URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent")
+    }
+
+    static let inputMonitoringHelpText =
+        "Mouse switching needs Input Monitoring.\n\n"
+        + "Enable SwitchWatch in Privacy & Security → Input Monitoring. "
+        + "If it is already on, toggle it off and on, then quit and reopen SwitchWatch. "
+        + "Ad-hoc rebuilds invalidate the old grant, so this also fixes a stale grant.\n\n"
+        + "Then check Monitors & Mice → your mouse → Channel choices."
+
+    /// True only when some profile switches a mouse channel and the running
+    /// app lacks effective Input Monitoring access.
+    static func needsInputMonitoringWarning(
+        profiles: [SwitchProfile],
+        access: InputMonitoringAccess
+    ) -> Bool {
+        access.needsAttention
+            && profiles.contains { $0.steps.contains { $0.kind == .logitechChannel } }
+    }
+
+    @objc private func showInputMonitoringHelp() {
+        // Unknown access may mean SwitchWatch isn't listed at all yet;
+        // requesting access adds the entry and shows the system prompt.
+        if inputMonitoringAccessProvider() == .unknown {
+            _ = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
+        }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Mouse switching: check Input Monitoring"
+        alert.informativeText = Self.inputMonitoringHelpText
+        alert.addButton(withTitle: "Open Input Monitoring")
+        alert.addButton(withTitle: "Not Now")
+        if alert.runModal() == .alertFirstButtonReturn,
+           let url = Self.inputMonitoringSettingsURL() {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     private func statusLine() -> String {

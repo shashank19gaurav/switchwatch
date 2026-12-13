@@ -290,16 +290,17 @@ private final class HardwareFake: DeviceHardwareType {
     var applyFailures = Set<String>()
     var applyErrors: [String: Error] = [:]
     var controlsError: Error?
+    var problems: [String: String] = [:]
     var applied: [SwitchStep] = []
     private(set) var controlsCalls = 0
 
     init(controls: [DeviceControl]) { self.controlsList = controls }
 
 
-    func controls() throws -> [DeviceControl] {
+    func controlScan() throws -> ControlScan {
         controlsCalls += 1
         if let controlsError { throw controlsError }
-        return controlsList
+        return ControlScan(controls: controlsList, problems: problems)
     }
 
     func apply(_ step: SwitchStep) throws {
@@ -368,6 +369,21 @@ private func testExecutor(_ t: AppTestRunner) {
     let missing = HardwareFake(controls: [displayControl(monitor2ID, "Monitor 2")])
     let missingReport = ProfileExecutor(hardware: missing).run(profile: profile)
     t.ok(missingReport.failed && missing.applied.isEmpty, "a missing target writes nothing")
+
+    // A detected mouse whose channel probe failed names that probe error,
+    // even when access is granted; an absent mouse keeps the plain message.
+    let probeFailed = HardwareFake(controls: [displayControl(monitor2ID, "Monitor 2")])
+    probeFailed.problems = [mouseID: "kIOReturnNotPermitted: HID access denied"]
+    let probeFailedReport = ProfileExecutor(hardware: probeFailed).run(
+        profile: SwitchProfile(system: "P", steps: [
+            SwitchStep(deviceID: mouseID, kind: .logitechChannel, value: 1),
+        ], expectedDepartures: []))
+    t.ok(probeFailedReport.failed && probeFailed.applied.isEmpty,
+         "a failed probe writes nothing")
+    t.ok(probeFailedReport.steps.first?.detail.contains("HID access denied") == true,
+         "preflight surfaces the probe error for a detected mouse")
+    t.ok(missingReport.steps.first?.detail.contains("Nothing was written") == true,
+         "a plain missing target still ends with nothing written")
 
     let ambiguous = HardwareFake(controls: controls + [displayControl(monitor1ID, "Duplicate")])
     let ambiguousReport = ProfileExecutor(hardware: ambiguous).run(profile: profile)
@@ -948,6 +964,30 @@ private func testAudioMenu(_ t: AppTestRunner) {
 }
 
 private func testMenu(_ t: AppTestRunner) {
+    // Input Monitoring warning: only a mouse-switching profile, and only
+    // when the running app lacks effective access.
+    let displayOnlyProfile = SwitchProfile(system: "Displays", steps: [
+        SwitchStep(deviceID: monitor1ID, kind: .displayInput, value: 17),
+    ], expectedDepartures: [])
+    t.ok(AppController.needsInputMonitoringWarning(
+        profiles: [windowsProfile(monitor1Value: 18)], access: .denied),
+         "denied access warns for a mouse profile")
+    t.ok(AppController.needsInputMonitoringWarning(
+        profiles: [windowsProfile(monitor1Value: 18)], access: .unknown),
+         "unknown access warns for a mouse profile")
+    t.ok(!AppController.needsInputMonitoringWarning(
+        profiles: [windowsProfile(monitor1Value: 18)], access: .granted),
+         "granted access shows no warning")
+    t.ok(!AppController.needsInputMonitoringWarning(
+        profiles: [displayOnlyProfile], access: .denied),
+         "a display-only profile never warns about Input Monitoring")
+    t.equal(AppController.inputMonitoringSettingsURL()?.absoluteString,
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent",
+            "the warning opens the Input Monitoring pane")
+    t.ok(AppController.inputMonitoringHelpText.contains("toggle it off and on")
+         && AppController.inputMonitoringHelpText.contains("quit and reopen"),
+         "the help names the stale-grant recovery steps")
+
     // A resolved profile is a real "Switch to <system>" action.
     let ready = windowsProfile(monitor1Value: 18)
     let readyItem = AppController.switchItem(
@@ -1374,7 +1414,7 @@ private func testMenu(_ t: AppTestRunner) {
     struct ApplyFailHardware: DeviceHardwareType {
         let control: DeviceControl
         func inventory() throws -> [DeskDevice] { [control.device] }
-        func controls() throws -> [DeviceControl] { [control] }
+        func controlScan() throws -> ControlScan { ControlScan(controls: [control]) }
         func apply(_ step: SwitchStep) throws { throw RawIDApplyError(id: step.deviceID) }
     }
     let applyFailControl = DeviceControl(

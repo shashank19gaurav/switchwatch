@@ -543,25 +543,28 @@ struct DeviceHardware: DeviceHardwareType {
 
     // MARK: Controls
 
-    /// A single failed source leaves the other controls available.
-    func controls() throws -> [DeviceControl] {
+    /// A single failed source leaves the other controls available. Probe
+    /// failures ride along in the same result so a report describes its own
+    /// scan, even when the menu refresh scans on another queue.
+    func controlScan() throws -> ControlScan {
         var displayError: Error?
         var hidError: Error?
         var found: [DeviceControl] = []
+        var problems: [String: String] = [:]
         do {
             found += try makeDisplayControls()
         } catch {
             displayError = error
         }
         do {
-            found += try makeHIDPPControls()
+            found += try makeHIDPPControls(problems: &problems)
         } catch {
             hidError = error
         }
         if let displayError, hidError != nil {
             throw displayError
         }
-        return Self.deduplicated(found)
+        return ControlScan(controls: Self.deduplicated(found), problems: problems)
     }
 
     private func makeDisplayControls() throws -> [DeviceControl] {
@@ -601,8 +604,12 @@ struct DeviceHardware: DeviceHardwareType {
         }
     }
 
-    private func makeHIDPPControls() throws -> [DeviceControl] {
+    private func makeHIDPPControls(problems: inout [String: String]) throws -> [DeviceControl] {
         try sources.hidppProbes().compactMap { probe in
+            if let error = probe.error, !error.isEmpty,
+               DeviceIdentifier.isWritableHIDID(probe.deviceID) {
+                problems[probe.deviceID] = error
+            }
             guard DeviceIdentifier.isWritableHIDID(probe.deviceID),
                   let hosts = probe.hosts, hosts >= 1,
                   let current = probe.currentOneBased, (1...hosts).contains(current) else {
