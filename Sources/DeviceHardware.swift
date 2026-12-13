@@ -227,34 +227,28 @@ struct DisplayControlProbe: Codable, Equatable {
 /// capabilities string costs ~1.2s per monitor over DDC, but its `vcp(60(...))`
 /// input list belongs to the monitor's firmware, so a later scan sends the
 /// confirmed inputs to the helper, which re-reads its own fresh inventory and
-/// skips the read only for the same EDID identity (serial + vendor + product
-/// + serialNumber). Reconnects get new registry IDs, so `fallback`/`builtin`/
-/// `name`/`audioUID` are deliberately not part of the match — otherwise the
-/// cache would miss exactly after a switch away and back. Only confirmed
-/// parses are cached; presence, current input and target matching stay fresh.
+/// skips the read only for the same EDID fingerprint (see
+/// `matchesEDIDIdentity`). Reconnects get new registry IDs, so `fallback`/
+/// `builtin`/`name`/`audioUID` are deliberately not part of the match.
+/// Only confirmed parses are cached; presence, current input and target
+/// matching stay fresh.
 final class DisplayCapabilityCache {
-    private struct Entry: Equatable {
-        let identity: DisplayIdentity
-        let inputs: [Int]
-    }
     private let lock = NSLock()
-    private var entries: [String: Entry] = [:]
+    private var entries: [String: CachedDisplayInputs] = [:]
 
     /// Every confirmed entry, keyed by serial, to hand to the helper. The
     /// helper (not the parent's older snapshot) decides reuse against the
     /// inventory it just read, so a reconnect in between cannot skip a read
-    /// for a different connection.
+    /// for a different panel.
     func snapshot() -> [String: CachedDisplayInputs] {
         lock.lock(); defer { lock.unlock() }
-        return entries.mapValues {
-            CachedDisplayInputs(identity: $0.identity, inputs: $0.inputs)
-        }
+        return entries
     }
 
     func store(identity: DisplayIdentity, inputs: [Int]) {
         guard let serial = identity.serial, !serial.isEmpty else { return }
         lock.lock(); defer { lock.unlock() }
-        entries[serial] = Entry(identity: identity, inputs: inputs)
+        entries[serial] = CachedDisplayInputs(identity: identity, inputs: inputs)
     }
 }
 
@@ -267,15 +261,19 @@ struct CachedDisplayInputs: Codable, Equatable {
 }
 
 extension DisplayIdentity {
-    /// EDID-born fields identifying the physical panel/firmware. Excludes
-    /// `fallback` (a per-connection registry ID), `builtin`, `name` and
-    /// `audioUID`, which can change across a reconnect without changing the
-    /// monitor's supported inputs.
+    /// Strong EDID fingerprint: serial + vendor + product + numeric serial,
+    /// all present. Missing optional fields never count as proof of the
+    /// same panel — two different monitors that both fail to report a
+    /// serialNumber would otherwise compare equal. Excludes `fallback`
+    /// (a per-connection registry ID), `builtin`, `name` and `audioUID`.
     func matchesEDIDIdentity(_ other: DisplayIdentity) -> Bool {
-        serial == other.serial
-            && vendorID == other.vendorID
-            && productID == other.productID
-            && serialNumber == other.serialNumber
+        guard let serial, !serial.isEmpty, serial == other.serial,
+              let vendorID, vendorID == other.vendorID,
+              let productID, productID == other.productID,
+              let serialNumber, serialNumber == other.serialNumber else {
+            return false
+        }
+        return true
     }
 }
 
@@ -950,7 +948,7 @@ struct DeviceHardware: DeviceHardwareType {
                 identity: identity, in: identities, cached: cached)
             if !reusable {
                 do {
-                    capabilities = try DDC.capabilities(serial: serial)
+                    capabilities = try DDC.capabilities(serial: serial, expected: identity)
                 } catch {
                     errors.append("capabilities: \(AppText.describe(error))")
                 }

@@ -60,6 +60,9 @@ public enum DDCError: LocalizedError {
     case invalidSerial
     case displayNotFound(String)
     case displayAmbiguous(String, Int)
+    /// The sink selected by serial is not the panel the caller enumerated;
+    /// its capabilities must not be attributed to (or cached under) that panel.
+    case identityMismatch(String)
     case communication(IOReturn, String)
     case invalidReply(String)
     case unsupportedVCP(UInt8)
@@ -76,6 +79,8 @@ public enum DDCError: LocalizedError {
             return "No display reports serial \(serial)"
         case .displayAmbiguous(let serial, let count):
             return "\(count) displays report serial \(serial); refusing to guess"
+        case .identityMismatch(let serial):
+            return "Display \(serial) changed between enumeration and capabilities read; refusing to attribute its inputs"
         case .communication(let code, let context):
             return "DDC \(context) failed (IOReturn 0x\(String(format: "%08X", code)))"
         case .invalidReply(let context):
@@ -178,11 +183,16 @@ public enum DDC {
 
     /// Reads the monitor's MCCS capabilities string in offset-addressed
     /// fragments. A display that cannot answer makes this throw; callers fall
-    /// back to the standard input list.
-    public static func capabilities(serial: String) throws -> String {
+    /// back to the standard input list. When `expected` is given, the sink
+    /// selected by serial must match its EDID identity, so a same-serial
+    /// replacement cannot attribute its inputs to the enumerated panel.
+    public static func capabilities(
+        serial: String,
+        expected: DisplayIdentity? = nil
+    ) throws -> String {
         let target = serial.trimmingCharacters(in: .whitespacesAndNewlines)
         return try ExchangeLock.withLock {
-            try withAVService(for: target) { api, av in
+            try withAVService(for: target, expected: expected) { api, av in
                 try assembleCapabilities { offset in
                     try readCapabilityFragment(api, av, offset: offset)
                 }
@@ -408,6 +418,7 @@ public enum DDC {
 
     private static func withAVService<T>(
         for serial: String,
+        expected: DisplayIdentity? = nil,
         _ body: (IOAVFunctions, UnsafeMutableRawPointer) throws -> T
     ) throws -> T {
         guard !serial.isEmpty else {
@@ -418,6 +429,16 @@ public enum DDC {
         defer { sinks.forEach { IOObjectRelease($0.proxy) } }
         let identified = sinks.filter { $0.serial != nil }
         let index = try uniqueIndex(for: serial, in: identified.map { $0.serial! })
+        // A same-serial panel swapped in between enumeration and this read
+        // must not lend its capabilities to the enumerated panel's cache entry.
+        if let expected {
+            let selected = identified[index]
+            guard selected.vendorID == expected.vendorID,
+                  selected.productID == expected.productID,
+                  selected.serialNumber == expected.serialNumber else {
+                throw DDCError.identityMismatch(serial)
+            }
+        }
         guard let av = api.create(nil, identified[index].proxy) else {
             throw DDCError.communication(kIOReturnNoDevice, "IOAVServiceCreateWithService")
         }
