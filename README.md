@@ -44,6 +44,16 @@ To preserve macOS privacy grants across rebuilds, sign with a stable personal or
 CODESIGN_IDENTITY="Your signing identity" ./build.sh
 ```
 
+Or store it once per checkout (kept out of version control):
+
+```sh
+git config --local switchwatch.codesignIdentity "<SHA-1 fingerprint>"
+```
+
+`build.sh` then uses it automatically (env still wins). With a stable
+identity, macOS keeps Input Monitoring/Bluetooth grants across
+rebuilds instead of invalidating them on every ad-hoc signature.
+
 ## Permissions
 
 SwitchWatch only asks for the permissions required by the features you use:
