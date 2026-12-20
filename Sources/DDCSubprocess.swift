@@ -3,19 +3,16 @@ import Foundation
 enum DDCServiceError: LocalizedError {
     case childFailed(String)
     case unverified(String)
-    case powerOffSent
 
     var errorDescription: String? {
         switch self {
-        case .powerOffSent: return "Power-off sent. No readback."
         case .childFailed(let detail), .unverified(let detail): return detail
         }
     }
 }
 
 /// Runs DDC work in a bounded child of the signed executable. `displays` and
-/// `displayIdentities` are read-only; `setInput` and `setPower` send at most
-/// one change.
+/// `displayIdentities` are read-only; `setInput` sends at most one change.
 struct DDCService {
     let executable: URL
     let runner: ProcessRunning
@@ -55,24 +52,9 @@ struct DDCService {
     }
 
     func setInput(serial: String, input: UInt8) throws {
-        try verifiedWrite(["--hardware-ddc-set", serial, String(input)])
-    }
-
-    /// Reads VCP 0xD6 power mode.
-    func readPower(serial: String) throws -> DisplayPowerState {
-        let output = try read(["--hardware-ddc-power-get", serial])
-        return try decode(DisplayPowerState.self, from: output, context: "display power")
-    }
-
-    /// Sets VCP 0xD6. A power-off the display could not confirm is `.unverified`.
-    func setPower(serial: String, power: DisplayPowerTarget) throws {
-        try verifiedWrite(["--hardware-ddc-power-set", serial, power.rawValue])
-    }
-
-    private func verifiedWrite(_ arguments: [String]) throws {
         let output: ProcessOutput
         do {
-            output = try run(arguments)
+            output = try run(["--hardware-ddc-set", serial, String(input)])
         } catch ProcessRunError.timedOut(let seconds) {
             throw DDCServiceError.unverified(
                 "DDC helper timed out after \(Int(seconds)) seconds; the write may have been sent.")
@@ -83,8 +65,6 @@ struct DDCService {
         switch output.status {
         case 0 where output.stdout == "verified\n":
             return
-        case 4 where arguments.first == "--hardware-ddc-power-set" && arguments.last == "off":
-            throw DDCServiceError.powerOffSent
         case 3:
             throw DDCServiceError.unverified(
                 detail.isEmpty ? "No verification from DDC helper" : detail)

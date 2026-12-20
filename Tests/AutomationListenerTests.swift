@@ -6,15 +6,16 @@ func checkAutomationListener(_ t: AppTestRunner) throws {
         let deadline = Date().addingTimeInterval(3)
         while !condition() && Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.01)) }
     }
-    let state = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    defer { try? FileManager.default.removeItem(at: state) }
-    var current = DisplayPowerState.on
-    var writes: [DisplayPowerTarget] = []
-    let hardware = DeviceHardware(sources: .init(
-        displays: { [DisplayIdentity(serial: "TEST", name: "Desk", fallback: "test")] },
-        readDisplayPower: { _ in current },
-        setDisplayPower: { _, target in writes.append(target); current = target.state }))
-    let coordinator = PowerAutomationCoordinator(hardware: hardware, stateURL: state)
+    let stateURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: stateURL) }
+    let state = DisplaySleepFakeState(.on)
+    let runner = DisplaySleepFakeRunner()
+    runner.handler = { _, arguments, _ in
+        if arguments == ["displaysleepnow"] { state.current = .off }
+        if arguments == ["-u", "-t", "1"] { state.current = .on }
+        return ProcessOutput(status: 0, stdout: "", stderr: "")
+    }
+    let coordinator = makeDisplaySleepCoordinator(runner: runner, state: state, url: stateURL)
     let token = try AutomationToken.generate()
     let listener = try AutomationListener(token: token, responseTimeout: 0.25) { request, reply in
         if request.cycle != "stall" { reply(coordinator.perform(request)) }
@@ -59,11 +60,11 @@ func checkAutomationListener(_ t: AppTestRunner) throws {
     t.equal(send(#"{"action":"off","cycle":"stall"}"#).status, 504, "stalled hardware request times out")
     t.ok(send().body.contains(#""state":"on""#), "status reaches coordinator")
     t.ok(send(off).body.contains(#""state":"off""#), "power-off reaches coordinator")
-    current = .on
+    state.current = .on
     t.ok(send(off).body.contains("skipped-duplicate"), "socket retry respects manual wake")
-    current = .off
+    state.current = .off
     t.ok(send(#"{"action":"on"}"#).body.contains(#""state":"on""#), "power-on reaches coordinator")
-    t.equal(writes, [.off, .on], "one write per event")
+    t.equal(runner.calls.map(\.arguments), [["displaysleepnow"], ["-u", "-t", "1"]], "one write per event")
     listener.stop()
     t.equal(send().status, -1, "stopped listener no longer accepts requests")
 }

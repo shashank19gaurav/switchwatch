@@ -41,15 +41,14 @@ struct PowerAutomationResponse: Encodable {
 struct PowerAutomationCoordinator {
     private struct Event: Codable {
         let key: String
-        var outcomes: [String: PowerMonitorResult.Outcome] = [:]
+        var outcomes: [String: PowerMonitorResult.Outcome]
     }
 
     private struct History: Codable {
         var events: [Event] = []
-        var lastOff: [DeskDevice] = []
     }
 
-    let hardware: DeviceHardware
+    var displaySleep = DisplaySleep()
     var stateURL = ConfigLoader.defaultURL.deletingLastPathComponent().appendingPathComponent("automation-state.json")
 
     private func history() throws -> History {
@@ -60,101 +59,73 @@ struct PowerAutomationCoordinator {
         }
     }
 
+    private func save(_ history: History) throws {
+        try FileManager.default.createDirectory(
+            at: stateURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONEncoder().encode(history).write(to: stateURL, options: .atomic)
+    }
+
     func perform(_ request: PowerAutomationRequest) -> PowerAutomationResponse {
         let action = request.action
         guard action != .off || request.cycle?.isEmpty == false else {
-            return .failure(400, "Power-off requires a cycle identifier.", action: action)
+            return .failure(400, "Display sleep requires a cycle identifier.", action: action)
         }
-        let displays: [DeskDevice]
         var history: History
         do {
-            displays = try hardware.writableDisplays()
-            history = try self.history()
+            history = action == .status ? History() : try self.history()
         } catch {
-            return .failure(503, "Cannot read display inventory or automation history.", action: action)
+            return .failure(503, "Cannot read automation history.", action: action)
         }
-        let targets = Dictionary(grouping: displays, by: \.id)
-        let event = request.cycle.map { action.rawValue + ":" + $0 }
-        if let previous = history.events.first(where: { $0.key == event }) {
-            // Replay the original targets, not the set of monitors connected at retry time.
-            let results = previous.outcomes.sorted { $0.key < $1.key }.map { id, prior -> PowerMonitorResult in
-                let matches = targets[id] ?? []
-                let current = matches.count == 1 ? try? hardware.readDisplayPower(deviceID: id) : nil
-                let name = matches.first?.name ?? history.lastOff.first { $0.id == id }?.name ?? "Display"
-                if prior != .confirmed {
-                    return .init(deviceID: id, name: name, outcome: prior, state: current,
-                                 message: "Earlier result not confirmed. No retry sent.")
-                }
-                let readable = current != nil && current != .unknown
-                return .init(deviceID: id, name: name, outcome: readable ? .skipped : .unverified, state: current,
-                             message: readable ? "Already handled. Power left unchanged." : "Current power unknown. No retry sent.")
+        let event: String? = action == .status ? nil : request.cycle.map { action.rawValue + ":" + $0 }
+        if let event, let previous = history.events.first(where: { $0.key == event }) {
+            let current = displaySleep.readState()
+            let prior = previous.outcomes[DisplaySleep.deviceID]
+            let outcome: PowerMonitorResult.Outcome
+            let message: String
+            if let prior, prior == .confirmed {
+                outcome = current == .unknown ? .unverified : .skipped
+                message = current == .unknown
+                    ? "Current Mac display state is unknown. No retry sent."
+                    : "Already handled. Mac display state left unchanged."
+            } else if let prior {
+                outcome = prior
+                message = "Earlier result not confirmed. No retry sent."
+            } else {
+                // Legacy per-monitor outcomes are not evidence for this aggregate.
+                outcome = .unverified
+                message = "Earlier event has no Mac-wide result. No retry sent."
             }
-            let ok = !results.isEmpty && results.allSatisfy { $0.outcome == .skipped }
-            return .init(ok: ok, action: action, message: "Duplicate event. No command sent.", results: results)
+            let result = PowerMonitorResult(
+                deviceID: DisplaySleep.deviceID, name: DisplaySleep.displayName,
+                outcome: outcome, state: current, message: message)
+            return .init(ok: outcome == .skipped, action: action,
+                         message: "Duplicate event. No command sent.", results: [result])
         }
-        let missing = history.lastOff.filter { targets[$0.id] == nil }
-        guard !displays.isEmpty || !missing.isEmpty else {
-            return .failure(503, "No writable external displays detected.", action: action)
-        }
-        let unique = displays.filter { targets[$0.id]?.count == 1 }
+
         if let event {
-            // Reserve before writing. A timeout or crash must not let a retry undo a manual wake.
-            var reservation = Event(key: event)
-            for display in displays + missing { reservation.outcomes[display.id] = .unverified }
+            // Reserve before writing. A timeout or crash must not permit a retry.
+            let reservation = Event(key: event, outcomes: [DisplaySleep.deviceID: .unverified])
             history.events = Array(history.events.suffix(255)) + [reservation]
-            if action == .off { history.lastOff = missing + unique }
             do {
-                try FileManager.default.createDirectory(at: stateURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try JSONEncoder().encode(history).write(to: stateURL, options: .atomic)
+                try save(history)
             } catch {
                 return .failure(503, "Cannot save automation history. No command sent.", action: action)
             }
         }
-        var results = displays.map { display -> PowerMonitorResult in
-            func result(_ outcome: PowerMonitorResult.Outcome, _ state: DisplayPowerState?, _ message: String) -> PowerMonitorResult {
-                .init(deviceID: display.id, name: display.name, outcome: outcome, state: state, message: message)
-            }
-            guard targets[display.id]?.count == 1 else { return result(.failed, nil, "Ambiguous display serial.") }
+
+        let result = displaySleep.perform(action)
+        if event != nil {
+            history.events[history.events.count - 1].outcomes[DisplaySleep.deviceID] = result.outcome
             do {
-                if action == .status {
-                    let current = try hardware.readDisplayPower(deviceID: display.id)
-                    guard current != .unknown else { return result(.unverified, current, "Unknown power mode.") }
-                    return result(.confirmed, current, current.rawValue)
-                }
-                let target: DisplayPowerTarget = action == .on ? .on : .off
-                try hardware.setDisplayPower(deviceID: display.id, target: target)
-                return result(.confirmed, target.state, "Power confirmed.")
-            } catch DDCServiceError.unverified(let detail) {
-                return result(.unverified, nil, detail)
-            } catch DDCServiceError.powerOffSent {
-                return result(.sentUnverified, nil, "Off sent. No readback.")
+                try save(history)
             } catch {
-                return result(.failed, nil, AppText.describe(error))
-            }
-        }
-        results += missing.map {
-            .init(deviceID: $0.id, name: $0.name, outcome: .failed, state: nil,
-                  message: "Display no longer reachable. Use its power button.")
-        }
-        if event != nil || (action == .on && !history.lastOff.isEmpty) {
-            if event != nil {
-                for result in results {
-                    history.events[history.events.count - 1].outcomes[result.deviceID] = result.outcome
-                }
-            }
-            if action == .on {
-                let awake = Set(results.filter { $0.state == .on }.map(\.deviceID))
-                history.lastOff.removeAll { awake.contains($0.id) }
-            }
-            do { try JSONEncoder().encode(history).write(to: stateURL, options: .atomic) }
-            catch {
                 return .init(ok: false, action: action, message: "Could not save event outcomes.",
-                             results: results, httpStatus: 500)
+                             results: [result], httpStatus: 500)
             }
         }
-        let ok = results.allSatisfy { $0.outcome == .confirmed }
-        let message = ok ? "Confirmed." : "Check individual displays."
-        return PowerAutomationResponse(ok: ok, action: action, message: message, results: results)
+        let ok = result.outcome == .confirmed
+        return PowerAutomationResponse(
+            ok: ok, action: action, message: ok ? "Confirmed." : "Check Mac displays.", results: [result])
     }
 }
 
@@ -238,7 +209,7 @@ enum AutomationHTTP {
                 return .reject(400, "Use 1 to 128 printable ASCII characters without spaces for cycle.")
             }
         }
-        guard action != .off || cycle != nil else { return .reject(400, "Power-off requires a cycle identifier.") }
+        guard action != .off || cycle != nil else { return .reject(400, "Display sleep requires a cycle identifier.") }
         return .request(.init(action: action, cycle: cycle))
     }
 

@@ -64,7 +64,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
 
     // Remote automation: opt-in Tailscale Serve in front of a loopback listener.
     private static let automationEnabled = "remoteAutomationEnabled"
-    lazy var powerCoordinator = PowerAutomationCoordinator(hardware: hardware)
+    lazy var powerCoordinator = PowerAutomationCoordinator()
     private let serveQueue = DispatchQueue(label: "switchwatch.serve")
     private let serve = TailscaleServeController()
     private var automationListener: AutomationListener?
@@ -200,7 +200,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
                 self.busy = false
                 defer { reply(response) }
                 guard request.action != .status else { return }
-                self.lastReportTitle = "Monitor power: \(request.action.rawValue)"
+                self.lastReportTitle = request.action == .off ? "Sleep Displays" : "Wake Displays"
                 var report = HandoffReport()
                 report.steps = response.results.map { result in
                     let status: StepStatus
@@ -209,12 +209,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
                     case .failed: status = .failed
                     case .unverified, .sentUnverified: status = .unverified
                     }
-                    let name = Config.friendlyName(for: result.deviceID, productName: result.name,
-                                                   customNames: self.config?.deviceNames ?? [:])
-                    return .init(title: name, status: status, detail: result.message)
+                    return .init(title: result.name, status: status, detail: result.message)
                 }
                 if response.httpStatus >= 400 || (!response.ok && !report.failed) {
-                    report.steps.append(.init(title: "Power", status: .failed, detail: response.message))
+                    report.steps.append(.init(title: "Display Sleep", status: .failed, detail: response.message))
                 }
                 self.lastReport = report
                 self.refreshUI()
@@ -1028,18 +1026,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
         folder.target = self
         menu.addItem(folder)
 
-        let power = NSMenuItem(title: "Monitor Power", action: nil, keyEquivalent: "")
-        let powerMenu = NSMenu()
-        powerMenu.autoenablesItems = false
-        for (title, action) in [("Turn On", PowerAutomationAction.on), ("Turn Off", .off)] {
-            let row = NSMenuItem(title: title, action: #selector(manualPower(_:)), keyEquivalent: "")
-            row.representedObject = action
-            row.target = self
-            row.isEnabled = canWritePower
-            powerMenu.addItem(row)
-        }
-        power.submenu = powerMenu
-        menu.addItem(power)
+        menu.addItem(Self.displaySleepMenu(isEnabled: canWritePower, target: self))
         menu.addItem(Self.remoteAutomationMenu(
             state: serveState,
             error: serveError,
@@ -1076,6 +1063,22 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
     }
 
     // MARK: - Menu item construction
+
+    /// System-wide display sleep actions; no per-monitor power commands.
+    static func displaySleepMenu(isEnabled: Bool, target: AnyObject?) -> NSMenuItem {
+        let item = NSMenuItem(title: "Display Sleep", action: nil, keyEquivalent: "")
+        let submenu = NSMenu()
+        submenu.autoenablesItems = false
+        for (title, action) in [("Sleep Displays", PowerAutomationAction.off), ("Wake Displays", .on)] {
+            let row = NSMenuItem(title: title, action: #selector(AppController.manualPower(_:)), keyEquivalent: "")
+            row.representedObject = action
+            row.target = target
+            row.isEnabled = isEnabled
+            submenu.addItem(row)
+        }
+        item.submenu = submenu
+        return item
+    }
 
     /// "Remote Automation" submenu: opt-in Serve controls, status and the
     /// endpoint/token copy actions. No Shortcuts setup lives in the app.

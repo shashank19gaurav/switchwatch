@@ -159,6 +159,16 @@ func runAutomationTests() throws -> Int {
     }
 
     // Menu.
+    let displaySleep = AppController.displaySleepMenu(isEnabled: true, target: nil)
+    let displaySleepRows = displaySleep.submenu?.items ?? []
+    t.equal(displaySleep.title, "Display Sleep", "display sleep menu title")
+    t.equal(displaySleepRows.map(\.title), ["Sleep Displays", "Wake Displays"], "display sleep action labels")
+    t.ok(displaySleepRows.count == 2 && displaySleepRows.allSatisfy(\.isEnabled),
+         "display sleep actions enabled")
+    let disabledDisplaySleepRows = AppController.displaySleepMenu(isEnabled: false, target: nil).submenu?.items ?? []
+    t.ok(disabledDisplaySleepRows.count == 2 && disabledDisplaySleepRows.allSatisfy { !$0.isEnabled },
+         "display sleep actions respect admission")
+
     func rows(_ state: TailscaleServeState?, busy: Bool = false) -> [String: Bool] {
         let listening: Bool
         if case .running = state { listening = true } else { listening = false }

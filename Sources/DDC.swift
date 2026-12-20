@@ -55,29 +55,6 @@ public struct DisplayVolume: Codable, Equatable {
     }
 }
 
-/// VCP 0xD6 power mode. MCCS 0x02 standby and 0x03 suspend are both
-/// `.standby`; 0x04 DPM off and 0x05 power-button off are both `.off`.
-public enum DisplayPowerState: String, Codable, Equatable {
-    case on, standby, off, unknown
-
-    init(vcp raw: UInt16) {
-        switch raw & 0xFF {
-        case 0x01: self = .on
-        case 0x02, 0x03: self = .standby
-        case 0x04, 0x05: self = .off
-        default: self = .unknown
-        }
-    }
-}
-
-/// The only power states SwitchWatch writes.
-public enum DisplayPowerTarget: String, Codable, Equatable {
-    case on, off
-
-    var state: DisplayPowerState { self == .on ? .on : .off }
-    var vcpValue: UInt16 { self == .on ? 0x01 : 0x04 }
-}
-
 public enum DDCError: LocalizedError {
     case privateAPIMissing(String)
     case invalidSerial
@@ -90,9 +67,6 @@ public enum DDCError: LocalizedError {
     case invalidReply(String)
     case unsupportedVCP(UInt8)
     case verificationFailed(serial: String, expected: UInt16, last: UInt16?)
-    /// Power-off was written but the display gave no valid readback afterwards,
-    /// which is normal for a panel that drops off DDC when it powers down.
-    case powerOffUnverified(serial: String)
     case lockFailed(String)
 
     public var errorDescription: String? {
@@ -116,8 +90,6 @@ public enum DDCError: LocalizedError {
         case .verificationFailed(let serial, let expected, let last):
             let observed = last.map { " (last readback 0x\(String(format: "%04X", $0)))" } ?? " (no readback)"
             return "Display \(serial) did not confirm the requested value \(expected)\(observed)"
-        case .powerOffUnverified(let serial):
-            return "Power-off sent to display \(serial); it stopped answering, so the result is unverified"
         case .lockFailed(let reason):
             return "DDC exchange lock failed: \(reason)"
         }
@@ -136,11 +108,6 @@ struct DDCVolumeExchange {
     let writeVolume: (UInt16) throws -> Void
 }
 
-struct DDCPowerExchange {
-    let readPower: () throws -> UInt16
-    let writePower: (UInt16) throws -> Void
-}
-
 public enum DDC {
     // IOAVService takes the I2C chip address, then the sub-address: DDC/CI
     // traffic goes to chip 0x37 at 0x51, EDID comes from chip 0x50 at 0x00.
@@ -150,7 +117,6 @@ public enum DDC {
     static let edidLength = 128
     static let inputVCP: UInt8 = 0x60
     static let volumeVCP: UInt8 = 0x62
-    static let powerVCP: UInt8 = 0xD6
     static let readAttempts = 4
     static let readWait: TimeInterval = 0.05
     static let retryWait: TimeInterval = 0.05
@@ -264,24 +230,6 @@ public enum DDC {
         }
     }
 
-    /// Reads VCP 0xD6 power mode.
-    public static func readPower(serial: String) throws -> DisplayPowerState {
-        let target = serial.trimmingCharacters(in: .whitespacesAndNewlines)
-        return try ExchangeLock.withLock {
-            DisplayPowerState(vcp: try makePowerExchange(for: target).readPower())
-        }
-    }
-
-    /// Reads first and skips the write when already at `power`, otherwise
-    /// sends one Set VCP 0xD6 and polls bounded readback.
-    public static func setPower(serial: String, power: DisplayPowerTarget) throws {
-        let target = serial.trimmingCharacters(in: .whitespacesAndNewlines)
-        try ExchangeLock.withLock {
-            try runSetPowerSequence(serial: target, power: power, exchange: makePowerExchange(for: target),
-                                    attempts: power == .on ? 12 : readbackAttempts)
-        }
-    }
-
     // MARK: - Set sequence
 
     private static func makeExchange(for serial: String) -> DDCExchange {
@@ -371,56 +319,6 @@ public enum DDC {
             }
         }
         throw DDCError.verificationFailed(serial: serial, expected: value, last: last)
-    }
-
-    private static func makePowerExchange(for serial: String) -> DDCPowerExchange {
-        DDCPowerExchange(
-            readPower: {
-                try withAVService(for: serial) { api, av in
-                    try readVCP(api, av, code: powerVCP)
-                }
-            },
-            writePower: { value in
-                try withAVService(for: serial) { api, av in
-                    try writeVCP(api, av, code: powerVCP, value: value)
-                }
-            }
-        )
-    }
-
-    /// Power-on succeeds only on a valid `.on` readback. Power-off succeeds on
-    /// a valid `.off` readback; if the display answers nothing after the write
-    /// it throws `powerOffUnverified` instead of failing outright.
-    static func runSetPowerSequence(
-        serial: String,
-        power: DisplayPowerTarget,
-        exchange: DDCPowerExchange,
-        attempts: Int = readbackAttempts,
-        interval: TimeInterval = readbackInterval,
-        sleep: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }
-    ) throws {
-        do {
-            if DisplayPowerState(vcp: try exchange.readPower()) == power.state {
-                return
-            }
-        } catch DDCError.invalidReply, DDCError.communication {
-            // A powered-down panel may not answer reads; the write still decides.
-        }
-        try exchange.writePower(power.vcpValue)
-        var last: UInt16?
-        for _ in 0..<attempts {
-            sleep(interval)
-            if let raw = try? exchange.readPower() {
-                last = raw
-                if DisplayPowerState(vcp: raw) == power.state {
-                    return
-                }
-            }
-        }
-        if power == .off, last == nil {
-            throw DDCError.powerOffUnverified(serial: serial)
-        }
-        throw DDCError.verificationFailed(serial: serial, expected: power.vcpValue, last: last)
     }
 
     // MARK: - Display matching

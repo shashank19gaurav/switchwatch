@@ -82,11 +82,13 @@ With hardware awake, run the read-only diagnostic to inspect stable device IDs a
 "build/SwitchWatch.app/Contents/MacOS/SwitchWatch" --diag
 ```
 
-## Remote automation (opt-in)
+## Display sleep and opt-in remote automation
 
-Use **Monitor Power → Turn On** or **Turn Off** locally without Tailscale or Shortcuts. Both actions target all external monitors with unique DDC serials. Check **Last** in the menu for each monitor's result.
+Choose **Display Sleep → Sleep Displays** to put all Mac displays to sleep, including the built-in screen. Press a key or move the mouse to wake them. You can also choose **Wake Displays**. Neither menu action requires Tailscale or Shortcuts.
 
-**Test wake while you're at the desk.** SwitchWatch sends DDC power mode `0x04` for off and `0x01` for on. Some monitors stop responding after `0x04`. You may need the physical power button. SwitchWatch never sends hard off `0x05`.
+SwitchWatch asks macOS to sleep the displays with `pmset displaysleepnow` or wake them with `caffeinate -u -t 1`. It never sends a DDC power-off command or changes your Mac's sleep settings. If the Mac itself goes to sleep, SwitchWatch can't receive remote requests until the Mac wakes.
+
+**Last** shows one result for `Mac displays`. The API returns `deviceID` `mac-displays` and the state macOS reports (`on`, `off`, or `unknown`). This doesn't confirm that each physical panel woke up.
 
 ### Connect an iPhone
 
@@ -94,7 +96,7 @@ Use **Monitor Power → Turn On** or **Turn Off** locally without Tailscale or S
 2. Keep the Mac awake, logged in, and connected. Launch SwitchWatch. Choose **Remote Automation → Start Serve**. The app listens only on a private `127.0.0.1` port. Tailscale proxies HTTPS to that listener. SwitchWatch refuses to replace another service on `8443`.
 3. Choose **Copy Endpoint URL**. In Shortcuts, add **Get Contents of URL** and paste the URL. It ends in `/v1/monitors/power`.
 4. Choose **Copy Bearer Token**. Add the `Authorization` header with the value `Bearer <token>`. Replace `<token>` with the copied value. Keep the space after `Bearer`. The Mac stores the token in the login Keychain. Don't share a Shortcut that contains it.
-5. To check connectivity first, replace `/power` with `/status` and use `GET` without a body. Check `results` for each monitor's state.
+5. To check connectivity without changing display sleep, send `GET /v1/monitors/status` with the same header and no body. Check `results` for the state of `Mac displays`.
 
 ### Create personal automations in Shortcuts
 
@@ -106,13 +108,15 @@ Use **Run Immediately** if available. Use `POST` with a JSON request body at the
 | Time of day at bedtime | `{"action":"off","cycle":"night-2026-12-20"}` |
 | Arrive home | `{"action":"on","cycle":"home-2026-12-20T18:00"}` |
 
-Each event acts once. If you turn a screen back on, the same event cannot turn it off again. A new departure or bedtime event can. SwitchWatch does not enforce a schedule in the background. It remembers the last 256 action and cycle pairs across relaunches, including attempts with no readback. Use a fresh ID for an intentional new command. `cycle` is required for off and optional for on. Use 1 to 128 printable ASCII characters without spaces.
+If you wake the displays after bedtime, a retry with the same `cycle` won't put them back to sleep. A new departure or bedtime event can. SwitchWatch remembers the last 256 action and cycle pairs across relaunches, including unconfirmed attempts. It doesn't enforce a schedule in the background.
 
-Check `ok` and `results` even for HTTP 200. `sent-unverified` means the display stopped responding after an off write. `unverified` means SwitchWatch could not confirm the result. `skipped-duplicate` leaves power unchanged. A busy app returns `409` instead of queuing a command. While a handoff awaits departure confirmation, you can check status but cannot change power. A `500` response means the app could not save the results after the attempt. Check status before starting a new event. A sleeping Mac cannot answer.
+`cycle` is required for `off` and optional for `on`. Use 1 to 128 printable ASCII characters without spaces. Requests without a cycle aren't deduplicated.
+
+Check `ok` and `results` even for HTTP 200. `sent-unverified` means the command was sent but its result could not be confirmed. `unverified` means aggregate status is unknown or unconfirmed. `skipped-duplicate` leaves display sleep unchanged. A busy app returns `409` instead of queuing a command. While a handoff awaits departure confirmation, you can check status but cannot change display sleep. A `500` response means the app could not save the results after the attempt. Check status before starting a new event.
 
 Quitting SwitchWatch stops its foreground Serve process. The next launch tries to start it again if you opted in. Choose **Stop Serve** to disable remote access and cancel that preference. To revoke a copied token, stop Serve, select **Regenerate Token**, and update the Shortcuts before restarting Serve.
 
-Only count hours when the displays would otherwise stay on. At ₹10 per kWh, two displays saving 29 W each for 10 hours a day save about ₹174 in 30 days. Subtract any extra power the Mac uses to stay awake.
+Only count savings for hours when the displays would otherwise have been active. Actual savings depend on hardware and usage and are not guaranteed.
 
 ## Known limits
 
