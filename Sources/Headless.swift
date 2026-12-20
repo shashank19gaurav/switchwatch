@@ -41,6 +41,7 @@ enum Headless {
             ("Hardware", runHardwareTests),
             ("App", runAppTests),
             ("AudioVolume", runAudioVolumeTests),
+            ("Automation", runAutomationTests),
         ]
         var failed = false
         for (name, suite) in suites {

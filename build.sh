@@ -100,6 +100,8 @@ PLIST
     -framework CoreGraphics \
     -framework IOBluetooth \
     -framework IOKit \
+    -framework Network \
+    -framework Security \
     -framework ServiceManagement \
     -framework SwiftUI \
     -framework UserNotifications \
