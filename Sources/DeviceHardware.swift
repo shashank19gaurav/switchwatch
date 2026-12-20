@@ -288,6 +288,8 @@ struct DeviceHardware: DeviceHardwareType {
         var hidppProbes: () throws -> [HIDPPProbe] = { [] }
         var setDisplayInput: (String, UInt8) throws -> Void = { _, _ in }
         var setLogitechChannel: (String, Int) throws -> Void = { _, _ in }
+        var readDisplayPower: (String) throws -> DisplayPowerState = { _ in .unknown }
+        var setDisplayPower: (String, DisplayPowerTarget) throws -> Void = { _, _ in }
 
         static func live() -> Sources {
             let ddc = DDCService()
@@ -299,7 +301,9 @@ struct DeviceHardware: DeviceHardwareType {
                 displayProbes: { try ddc.controlProbes(cached: $0) },
                 hidppProbes: { try hidpp.controls() },
                 setDisplayInput: { try ddc.setInput(serial: $0, input: $1) },
-                setLogitechChannel: { try hidpp.setChannel(deviceID: $0, channel: $1) })
+                setLogitechChannel: { try hidpp.setChannel(deviceID: $0, channel: $1) },
+                readDisplayPower: { try ddc.readPower(serial: $0) },
+                setDisplayPower: { try ddc.setPower(serial: $0, power: $1) })
         }
     }
 
@@ -340,6 +344,30 @@ struct DeviceHardware: DeviceHardwareType {
     func displays() -> [DeskDevice] {
         if let sample = try? displaySample() { return sample }
         return Self.buildInventory(displays: sources.cgDisplays(), registry: RegistrySnapshot())
+    }
+
+    /// Writable external displays are sourced from DDC identities. Inventory-only
+    /// CoreGraphics rows never become power targets.
+    func writableDisplays() throws -> [DeskDevice] {
+        return try sources.displays().compactMap { identity in
+            guard !identity.builtin, let serial = identity.serial, Self.validSerial(serial) else { return nil }
+            let id = DeviceIdentifier.display(serial: serial)
+            return DeskDevice(id: id, name: identity.name ?? "Display", category: .display)
+        }
+    }
+
+    func readDisplayPower(deviceID: String) throws -> DisplayPowerState {
+        guard let serial = DeviceIdentifier.displaySerial(from: deviceID) else {
+            throw DDCServiceError.childFailed("\(deviceID) is not a writable display identity.")
+        }
+        return try sources.readDisplayPower(serial)
+    }
+
+    func setDisplayPower(deviceID: String, target: DisplayPowerTarget) throws {
+        guard let serial = DeviceIdentifier.displaySerial(from: deviceID) else {
+            throw DDCServiceError.childFailed("\(deviceID) is not a writable display identity.")
+        }
+        try sources.setDisplayPower(serial, target)
     }
 
     /// Pairs each DDC identity with one CoreGraphics display by EDID numeric
@@ -894,6 +922,22 @@ struct DeviceHardware: DeviceHardwareType {
             return runChild {
                 try writeJSON(DDC.setVolume(serial: arguments[1], value: UInt16(value)))
             }
+        case "--hardware-ddc-power-get" where arguments.count == 2:
+            guard validSerial(arguments[1]) else {
+                return childUsage()
+            }
+            return runChild {
+                try writeJSON(DDC.readPower(serial: arguments[1]))
+            }
+        case "--hardware-ddc-power-set" where arguments.count == 3:
+            guard validSerial(arguments[1]),
+                  let power = DisplayPowerTarget(rawValue: arguments[2]) else {
+                return childUsage()
+            }
+            return runChild {
+                try DDC.setPower(serial: arguments[1], power: power)
+                print("verified")
+            }
         case "--hardware-hidpp-set" where arguments.count == 3:
             guard validDeviceID(arguments[1]),
                   let channel = Int(arguments[2]), (1...255).contains(channel) else {
@@ -975,6 +1019,7 @@ struct DeviceHardware: DeviceHardwareType {
             writeChildError(AppText.describe(error))
             if let error = error as? DDCServiceError, case .unverified = error { return 3 }
             if let error = error as? DDCError, case .verificationFailed = error { return 3 }
+            if let error = error as? DDCError, case .powerOffUnverified = error { return 4 }
             return 1
         }
     }

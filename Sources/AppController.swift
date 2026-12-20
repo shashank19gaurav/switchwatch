@@ -62,6 +62,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
     /// Seam for tests; production reads the live TCC grant each menu build.
     var inputMonitoringAccessProvider: () -> InputMonitoringAccess = { InputMonitoringAccess.current() }
 
+    // Remote automation: opt-in Tailscale Serve in front of a loopback listener.
+    private static let automationEnabled = "remoteAutomationEnabled"
+    lazy var powerCoordinator = PowerAutomationCoordinator(hardware: hardware)
+    private let serveQueue = DispatchQueue(label: "switchwatch.serve")
+    private let serve = TailscaleServeController()
+    private var automationListener: AutomationListener?
+    private var serveProcess: Process?
+    private var serveState: TailscaleServeState?
+    private var serveError: String?
+    private var serveBusy = false
+
     override init() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         hardware = DeviceHardware()
@@ -106,6 +117,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
         audioController?.refresh()
         refreshNotificationStatus(requestIfNeeded: true)
         refreshUI()
+        if UserDefaults.standard.bool(forKey: Self.automationEnabled) { startServe() }
     }
 
     /// Push a locked copy of the name maps to the audio controller (main thread
@@ -167,6 +179,158 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
         audioController?.stopObserving()
         pollTimer?.invalidate()
         pollTimer = nil
+        closeListener()
+    }
+
+    // MARK: - Remote automation
+
+    func runPower(_ request: PowerAutomationRequest, reply: @escaping AutomationListener.Reply) {
+        assert(Thread.isMainThread)
+        guard !busy else {
+            reply(.failure(409, "Another hardware command is running.", action: request.action))
+            return
+        }
+        busy = true
+        let coordinator = powerCoordinator
+        hardwareQueue.async {
+            let response = coordinator.perform(request)
+            DispatchQueue.main.async {
+                self.busy = false
+                self.lastReportTitle = "Monitor power: \(request.action.rawValue)"
+                var report = HandoffReport()
+                report.steps = response.results.map { result in
+                    let status: StepStatus
+                    switch result.outcome {
+                    case .confirmed, .skipped: status = .ok
+                    case .failed: status = .failed
+                    case .unverified, .sentUnverified: status = .unverified
+                    }
+                    let name = Config.friendlyName(for: result.deviceID, productName: result.name,
+                                                   customNames: self.config?.deviceNames ?? [:])
+                    return .init(title: name, status: status, detail: result.message)
+                }
+                if report.steps.isEmpty {
+                    report.steps = [.init(title: "Power", status: .failed, detail: response.message)]
+                }
+                self.lastReport = report
+                self.refreshUI()
+                reply(response)
+            }
+        }
+    }
+
+    @objc private func manualPower(_ sender: NSMenuItem) {
+        guard let action = sender.representedObject as? PowerAutomationAction else { return }
+        runPower(.init(action: action, cycle: UUID().uuidString)) { _ in }
+    }
+
+    @objc private func startServe() { checkServe(start: true) }
+    @objc private func refreshServe() { checkServe() }
+
+    @objc private func stopServe() {
+        UserDefaults.standard.set(false, forKey: Self.automationEnabled)
+        closeListener()
+    }
+
+    @objc private func copyServeEndpoint() {
+        guard case .running(let endpoint) = serveState else { return }
+        copyToPasteboard(endpoint + "/v1/monitors/power")
+    }
+
+    @objc private func copyAutomationToken() {
+        do { copyToPasteboard(try AutomationToken.loadOrCreate()) }
+        catch { serveError = AppText.describe(error) }
+    }
+
+    @objc private func regenerateToken() {
+        let alert = NSAlert()
+        alert.messageText = "Replace the bearer token?"
+        alert.informativeText = "Update your Shortcuts with the new token before starting Serve again."
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Replace Token")
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
+        do { try AutomationToken.regenerate() }
+        catch { serveError = AppText.describe(error) }
+    }
+
+    private func copyToPasteboard(_ text: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    private func closeListener(error: String? = nil) {
+        if let process = serveProcess, process.isRunning { process.terminate() }
+        serveProcess = nil
+        automationListener?.stop()
+        automationListener = nil
+        serveBusy = false
+        serveState = .stopped
+        serveError = error
+    }
+
+    private func checkServe(start: Bool = false, attempts: Int = 0) {
+        guard !serveBusy else { return }
+        serveBusy = true
+        serveError = nil
+        let port = automationListener?.port
+        let process = serveProcess
+        let serve = self.serve
+        serveQueue.async {
+            let result = Result { try serve.status(port: port) }
+            DispatchQueue.main.async {
+                guard self.serveProcess === process else { return }
+                self.serveBusy = false
+                do {
+                    let state = try result.get()
+                    switch state {
+                    case .conflict:
+                        self.closeListener()
+                        self.serveState = state
+                    case .stopped where start:
+                        try self.openListener()
+                    case .stopped where attempts > 0:
+                        self.serveBusy = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                            guard self.serveProcess === process else { return }
+                            self.serveBusy = false
+                            self.checkServe(attempts: attempts - 1)
+                        }
+                    case .stopped:
+                        self.closeListener(error: process == nil ? nil : "Serve unavailable. Check Tailscale login and HTTPS permissions.")
+                    case .running:
+                        self.serveState = state
+                        UserDefaults.standard.set(true, forKey: Self.automationEnabled)
+                    }
+                } catch {
+                    if case .running = self.serveState, process?.isRunning == true {
+                        self.serveError = AppText.describe(error)
+                    } else { self.closeListener(error: AppText.describe(error)) }
+                }
+            }
+        }
+    }
+
+    private func openListener() throws {
+        let listener = try AutomationListener(token: AutomationToken.loadOrCreate()) { [weak self] request, reply in
+            guard let self, case .running = self.serveState, self.serveProcess?.isRunning == true else {
+                reply(.failure(503, "Serve is not ready."))
+                return
+            }
+            self.runPower(request, reply: reply)
+        }
+        serveBusy = true
+        automationListener = listener
+        listener.start(onReady: { [weak self] port in
+            guard let self else { return }
+            do {
+                self.serveProcess = try self.serve.start(port: port) { [weak self] process in
+                    guard let self, self.serveProcess === process else { return }
+                    self.closeListener(error: "Serve exited (\(process.terminationStatus)). Check Tailscale login and Serve permissions.")
+                }
+                self.serveBusy = false
+                self.checkServe(attempts: 10)
+            } catch { self.closeListener(error: AppText.describe(error)) }
+        }, onFailure: { [weak self] message in self?.closeListener(error: message) })
     }
 
     // MARK: - Configuration and polling
@@ -861,6 +1025,26 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
         folder.target = self
         menu.addItem(folder)
 
+        let power = NSMenuItem(title: "Monitor Power", action: nil, keyEquivalent: "")
+        let powerMenu = NSMenu()
+        powerMenu.autoenablesItems = false
+        for (title, action) in [("Turn On", PowerAutomationAction.on), ("Turn Off", .off)] {
+            let row = NSMenuItem(title: title, action: #selector(manualPower(_:)), keyEquivalent: "")
+            row.representedObject = action
+            row.target = self
+            row.isEnabled = !busy
+            powerMenu.addItem(row)
+        }
+        power.submenu = powerMenu
+        menu.addItem(power)
+        menu.addItem(Self.remoteAutomationMenu(
+            state: serveState,
+            error: serveError,
+            busy: serveBusy,
+            listening: automationListener?.ready == true,
+            optedIn: UserDefaults.standard.bool(forKey: Self.automationEnabled),
+            target: self))
+
         menu.addItem(.separator())
 
         let activeSpeaker = Self.activeSpeakerMenuItem(state: audioState, target: self)
@@ -889,6 +1073,48 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
     }
 
     // MARK: - Menu item construction
+
+    /// "Remote Automation" submenu: opt-in Serve controls, status and the
+    /// endpoint/token copy actions. No Shortcuts setup lives in the app.
+    static func remoteAutomationMenu(
+        state: TailscaleServeState?,
+        error: String?,
+        busy: Bool,
+        listening: Bool,
+        optedIn: Bool = false,
+        target: AnyObject?
+    ) -> NSMenuItem {
+        let item = NSMenuItem(title: "Remote Automation", action: nil, keyEquivalent: "")
+        let submenu = NSMenu()
+        submenu.autoenablesItems = false
+        let running: Bool
+        let statusText: String
+        switch state {
+        case nil: running = false; statusText = busy ? "Serve: checking…" : "Serve: unknown"
+        case .stopped?: running = false; statusText = "Serve: Off"
+        case .running(let endpoint)?: running = true; statusText = listening ? "Serve: On — \(endpoint)" : "Serve mapped, listener off"
+        case .conflict(let detail)?: running = false; statusText = "Serve: \(detail)"
+        }
+        var rows: [(String, Selector?, Bool)] = [(busy ? "Serve: working…" : statusText, nil, false)]
+        if let error { rows.append(("Error: \(error)", nil, false)) }
+        rows += [
+            ("Start Serve", #selector(startServe), !busy && !listening),
+            ("Stop Serve", #selector(stopServe), listening || (!busy && (running || optedIn))),
+            ("Refresh Status", #selector(refreshServe), !busy),
+            ("Copy Endpoint URL", #selector(copyServeEndpoint), running && listening && !busy),
+            ("Copy Bearer Token", #selector(copyAutomationToken), true),
+            ("Regenerate Token…", #selector(regenerateToken), !listening && !busy),
+        ]
+        for (title, action, enabled) in rows {
+            let row = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            row.target = target
+            row.isEnabled = enabled
+            row.toolTip = action == nil ? title : nil
+            submenu.addItem(row)
+        }
+        item.submenu = submenu
+        return item
+    }
 
     /// The "Switch to <system>" item. The command gate disables it while a
     /// command runs; an unresolved step does not, because the click must be

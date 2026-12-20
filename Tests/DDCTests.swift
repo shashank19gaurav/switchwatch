@@ -371,6 +371,152 @@ func runDDCTests() throws -> Int {
     }
     runner.error = nil
 
+    // MARK: Power (VCP 0xD6)
+
+    equal(DDC.getVCPRequest(code: 0xD6), [0x82, 0x01, 0xD6, 0x6A], "Get VCP 0xD6 request")
+    equal(DDC.setVCPRequest(code: 0xD6, value: DisplayPowerTarget.off.vcpValue),
+          [0x84, 0x03, 0xD6, 0x00, 0x04, 0x6A], "Set VCP 0xD6 power-off frame")
+    equal(DDC.setVCPRequest(code: 0xD6, value: DisplayPowerTarget.on.vcpValue),
+          [0x84, 0x03, 0xD6, 0x00, 0x01, 0x6F], "Set VCP 0xD6 power-on frame")
+    equal(DDC.parseVCPReply(reply(0x0004, code: 0xD6, max: 5), code: 0xD6), .value(4),
+          "Parse VCP 0xD6 reply")
+    equal(DDC.parseVCPReply(reply(0x0004, code: 0xD6), code: 0x60), .invalid,
+          "A 0xD6 reply is not an input reply")
+    equal([1, 2, 3, 4, 5, 0, 6, 0x0101].map { DisplayPowerState(vcp: UInt16($0)) },
+          [.on, .standby, .standby, .off, .off, .unknown, .unknown, .on],
+          "MCCS power modes map to on/standby/off/unknown by low byte")
+
+    func runPower(
+        _ target: DisplayPowerTarget,
+        reads: [Result<UInt16, DDCError>],
+        writeError: DDCError? = nil
+    ) -> (writes: [UInt16], error: Error?) {
+        var queue = reads
+        var written: [UInt16] = []
+        let exchange = DDCPowerExchange(
+            readPower: {
+                // An exhausted queue models a display that stopped answering.
+                guard !queue.isEmpty else { throw DDCError.invalidReply("no reply") }
+                return try queue.removeFirst().get()
+            },
+            writePower: {
+                if let writeError { throw writeError }
+                written.append($0)
+            })
+        do {
+            try DDC.runSetPowerSequence(
+                serial: "DEMO001", power: target, exchange: exchange,
+                attempts: 3, interval: 0, sleep: { _ in })
+            return (written, nil)
+        } catch {
+            return (written, error)
+        }
+    }
+    let gone = DDCError.communication(-536870208, "read reply")
+
+    var power = runPower(.on, reads: [.success(1)])
+    check(power.error == nil && power.writes.isEmpty, "Power-on of an on display writes nothing")
+    power = runPower(.off, reads: [.success(5)])
+    check(power.error == nil && power.writes.isEmpty, "Power-off of an off display writes nothing")
+
+    power = runPower(.on, reads: [.success(4), .success(4), .success(1)])
+    check(power.error == nil, "Power-on confirms on a valid on readback")
+    equal(power.writes, [0x01], "Power-on sends exactly one Set VCP 0x01")
+
+    power = runPower(.on, reads: [.failure(gone), .success(1)])
+    check(power.error == nil, "Power-on writes when the first read gets no answer")
+    equal(power.writes, [0x01], "Unanswered first read still sends one power-on")
+
+    power = runPower(.on, reads: [.success(4)])
+    if case DDCError.verificationFailed(_, let expected, let last)? = power.error {
+        check(expected == 1 && last == nil, "Power-on with no readback reports no readback")
+    } else {
+        check(false, "Power-on with no readback must not succeed: \(String(describing: power.error))")
+    }
+    power = runPower(.on, reads: [.success(4), .success(2), .success(2), .success(2)])
+    if case DDCError.verificationFailed(_, _, let last)? = power.error {
+        equal(last, 2, "Power-on left in standby reports the last readback")
+    } else {
+        check(false, "Power-on left in standby must not succeed: \(String(describing: power.error))")
+    }
+
+    power = runPower(.off, reads: [.success(1), .success(4)])
+    check(power.error == nil, "Power-off confirms on a valid off readback")
+    equal(power.writes, [0x04], "Power-off sends exactly one Set VCP 0x04")
+
+    power = runPower(.off, reads: [.success(1)])
+    if case DDCError.powerOffUnverified(let serial)? = power.error {
+        equal(serial, "DEMO001", "Power-off to an unreachable display is sent but unverified")
+    } else {
+        check(false, "Unreachable power-off raised \(String(describing: power.error))")
+    }
+    equal(power.writes, [0x04], "Unreachable power-off still sent exactly one write")
+    check(power.error.map(AppText.describe)?.contains("sent") == true,
+          "Unverified power-off says the command was sent")
+
+    power = runPower(.off, reads: [.success(1), .success(1), .success(1), .success(1)])
+    if case DDCError.verificationFailed(_, let expected, let last)? = power.error {
+        check(expected == 4 && last == 1, "Power-off still reading on is a verification failure")
+    } else {
+        check(false, "Power-off still reading on raised \(String(describing: power.error))")
+    }
+
+    power = runPower(.off, reads: [.failure(.unsupportedVCP(0xD6))])
+    check(power.writes.isEmpty, "Unsupported VCP 0xD6 writes nothing")
+    if case DDCError.unsupportedVCP? = power.error {} else {
+        check(false, "Unsupported VCP 0xD6 raised \(String(describing: power.error))")
+    }
+    power = runPower(.off, reads: [.failure(.displayNotFound("DEMO001"))])
+    check(power.writes.isEmpty, "A missing display gets no power write")
+    power = runPower(.on, reads: [.failure(gone)], writeError: gone)
+    if case DDCError.communication? = power.error {} else {
+        check(false, "A failed power write raised \(String(describing: power.error))")
+    }
+
+    equal(DeviceHardware.child(["--hardware-ddc-power-set", "M1", "standby"]), 2,
+          "Power-set accepts only on or off")
+    equal(DeviceHardware.child(["--hardware-ddc-power-set", " M1", "off"]), 2,
+          "A padded power-set serial is usage")
+    equal(DeviceHardware.child(["--hardware-ddc-power-get", ""]), 2,
+          "An empty power-get serial is usage")
+
+    runner.output = ProcessOutput(status: 0, stdout: "\"standby\"\n", stderr: "")
+    equal(try service.readPower(serial: "DEMO001"), .standby, "DDCService readPower decodes child JSON")
+    equal(runner.invocations.last, ["--hardware-ddc-power-get", "DEMO001"],
+          "DDCService readPower uses the power-get child flag")
+
+    runner.output = ProcessOutput(status: 0, stdout: "verified\n", stderr: "")
+    try service.setPower(serial: "DEMO001", power: .off)
+    equal(runner.invocations.last, ["--hardware-ddc-power-set", "DEMO001", "off"],
+          "DDCService setPower uses the power-set child flag")
+
+    runner.output = ProcessOutput(status: 4, stdout: "", stderr: "Power-off sent to display DEMO001\n")
+    do {
+        try service.setPower(serial: "DEMO001", power: .off)
+        check(false, "An unanswered power-off is not verified")
+    } catch DDCServiceError.powerOffSent {
+        check(true, "Sent with no readback is distinct from a helper timeout")
+    }
+    runner.output = ProcessOutput(status: 3, stdout: "", stderr: "Power-off sent to display DEMO001\n")
+    do {
+        try service.setPower(serial: "DEMO001", power: .off)
+        check(false, "A status-3 power set throws")
+    } catch DDCServiceError.unverified(let detail) {
+        check(detail.contains("sent"), "A status-3 power set is unverified, not failed")
+    } catch {
+        check(false, "A status-3 power set threw \(error)")
+    }
+
+    runner.output = ProcessOutput(status: 0, stdout: "", stderr: "")
+    do {
+        try service.setPower(serial: "DEMO001", power: .on)
+        check(false, "Power-on without a verified line throws")
+    } catch DDCServiceError.unverified {
+        check(true, "Power-on without a verified line is unverified")
+    } catch {
+        check(false, "Power-on without a verified line threw \(error)")
+    }
+
     // MARK: Capabilities
 
     let request0 = DDC.capabilitiesRequest(offset: 0)
