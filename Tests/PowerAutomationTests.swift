@@ -119,10 +119,16 @@ func checkPowerAutomation(_ t: AppTestRunner) throws {
     t.ok(reporting.lastReport?.steps.contains { $0.status == .failed && $0.detail == save?.message } == true,
          "menu reports the save failure alongside the hardware result")
 
+    let recovered = PowerAutomationCoordinator(hardware: hardware, stateURL: folder.appendingPathComponent("reservation.json"))
+    let replay = recovered.perform(home)
+    t.ok(!replay.ok && replay.results.map(\.deviceID) == ["display:A"] && replay.results.first?.outcome == .unverified,
+         "interrupted event retains its original display even when offline")
+    displays = [first]
+    t.ok(!recovered.perform(home).ok && writes.count == 10, "recovery does not repeat an uncertain write after reconnection")
+
     let profile = SwitchProfile(system: "Desk", steps: [], expectedDepartures: ["mouse"])
     let handoff = AppController(config: Config(profiles: [profile]), controls: [], executor: ProfileExecutor(hardware: hardware),
                                 presentBlocker: { _ in })
-    displays = [first]
     handoff.powerCoordinator = arrival
     let start = NSMenuItem()
     start.representedObject = profile.id.uuidString

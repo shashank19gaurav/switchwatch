@@ -99,7 +99,9 @@ struct PowerAutomationCoordinator {
         let unique = displays.filter { targets[$0.id]?.count == 1 }
         if let event {
             // Reserve before writing. A timeout or crash must not let a retry undo a manual wake.
-            history.events = Array(history.events.suffix(255)) + [Event(key: event)]
+            var reservation = Event(key: event)
+            for display in displays + missing { reservation.outcomes[display.id] = .unverified }
+            history.events = Array(history.events.suffix(255)) + [reservation]
             if action == .off { history.lastOff = missing + unique }
             do {
                 try FileManager.default.createDirectory(at: stateURL.deletingLastPathComponent(), withIntermediateDirectories: true)
