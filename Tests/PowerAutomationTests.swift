@@ -32,7 +32,9 @@ func checkPowerAutomation(_ t: AppTestRunner) throws {
     failure = .powerOffSent
     t.equal(run(.off, "leave").results.first?.outcome, .sentUnverified, "sent without readback")
     failure = .childFailed("unreachable")
-    t.ok(!run(.off, "leave").ok, "unreadable duplicate is not confirmed")
+    let unreadable = run(.off, "leave")
+    t.ok(!unreadable.ok && unreadable.results.first?.outcome == .sentUnverified,
+         "a failed retry read preserves the original unverified write")
     failure = nil
     _ = run(.off, "night")
     t.equal(writes, ["Aoff", "Aoff"], "no repeat for stale events or failed reads")
@@ -43,7 +45,6 @@ func checkPowerAutomation(_ t: AppTestRunner) throws {
     t.ok(!mixed.ok, "partial success is not confirmation")
     _ = run(.on, "home")
     t.equal(writes.count, 4, "an arrival retry does not resend after timeout")
-    failure = nil
     failure = .childFailed("write rejected")
     let failed = run(.off, "partial")
     t.equal(failed.results.map(\.outcome), [.failed, .confirmed], "one display fails while the other succeeds")
@@ -81,4 +82,61 @@ func checkPowerAutomation(_ t: AppTestRunner) throws {
     var rejection: Int?
     app.runPower(.init(action: .off, cycle: "conflict")) { rejection = $0.httpStatus }
     t.equal(rejection, 409, "manual input switch blocks a simultaneous remote power action")
+    waitFor { app.lastReport != nil }
+
+    let arrival = PowerAutomationCoordinator(hardware: hardware, stateURL: folder.appendingPathComponent("arrival.json"))
+    let home = PowerAutomationRequest(action: .on, cycle: "home")
+    displays = [first, second]
+    failure = .childFailed("rejected")
+    t.equal(arrival.perform(home).results.map(\.outcome), [.failed, .confirmed], "arrival without prior off")
+    failure = nil
+    displays = [second]
+    let partial = arrival.perform(home)
+    t.ok(!partial.ok && partial.results.contains { $0.deviceID == "display:A" && $0.outcome == .failed },
+         "retry includes an absent display that failed the original arrival")
+    displays = []
+    t.equal(arrival.perform(home).results.map(\.outcome), [.failed, .unverified],
+            "retry retains both displays even when neither is reachable")
+    t.equal(writes.count, 10, "retries never repeat arrival writes")
+
+    func waitFor(_ done: () -> Bool) {
+        let limit = Date().addingTimeInterval(2)
+        while !done() && Date() < limit { RunLoop.current.run(until: Date().addingTimeInterval(0.01)) }
+    }
+    let state = folder.appendingPathComponent("save-failure.json")
+    let fault = DeviceHardware(sources: .init(displays: { [first] }, setDisplayPower: { _, _ in
+        // Replace the reservation with a directory so only the final atomic save fails.
+        try FileManager.default.moveItem(at: state, to: folder.appendingPathComponent("reservation.json"))
+        try FileManager.default.createDirectory(at: state, withIntermediateDirectories: false)
+    }))
+    let reporting = AppController(config: Config(), controls: [], executor: ProfileExecutor(hardware: fault), presentBlocker: { _ in })
+    reporting.powerCoordinator = PowerAutomationCoordinator(hardware: fault, stateURL: state)
+    var save: PowerAutomationResponse?
+    reporting.runPower(home) { save = $0 }
+    waitFor { save != nil }
+    t.ok(save?.httpStatus == 500 && save?.ok == false && save?.results.first?.outcome == .confirmed,
+         "history save fails after display confirmation")
+    t.ok(reporting.lastReport?.steps.contains { $0.status == .failed && $0.detail == save?.message } == true,
+         "menu reports the save failure alongside the hardware result")
+
+    let profile = SwitchProfile(system: "Desk", steps: [], expectedDepartures: ["mouse"])
+    let handoff = AppController(config: Config(profiles: [profile]), controls: [], executor: ProfileExecutor(hardware: hardware),
+                                presentBlocker: { _ in })
+    displays = [first]
+    handoff.powerCoordinator = arrival
+    let start = NSMenuItem()
+    start.representedObject = profile.id.uuidString
+    _ = handoff.perform(NSSelectorFromString("runProfile:"), with: start)
+    waitFor { handoff.lastReport != nil }
+    let original = handoff.lastReport
+    var status: PowerAutomationResponse?
+    handoff.runPower(.init(action: .status, cycle: nil)) { status = $0 }
+    waitFor { status != nil }
+    t.ok(original?.commandSent == true && status?.ok == true && handoff.lastReport == original && handoff.lastReportTitle == "Desk",
+         "read-only status leaves the handoff report intact during departure confirmation")
+    var blockedPower: PowerAutomationResponse?
+    handoff.runPower(.init(action: .off, cycle: "handoff")) { blockedPower = $0 }
+    waitFor { blockedPower != nil }
+    t.ok(blockedPower?.httpStatus == 409 && handoff.lastReport == original && writes.count == 10,
+         "a pending departure warning cannot attach to an intervening power write")
 }

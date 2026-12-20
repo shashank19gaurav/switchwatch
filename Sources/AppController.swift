@@ -42,8 +42,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
     private var config: Config? { didSet { syncAudioNameMaps() } }
     private var configError: String?
     private var engine: MonitorEngine?
-    private var lastReport: HandoffReport?
-    private var lastReportTitle: String?
+    private(set) var lastReport: HandoffReport?
+    private(set) var lastReportTitle: String?
     private var cachedControls: [DeviceControl] = []
     private var latestPeripherals: [DeskDevice] = []
     private var controlsInFlight = false
@@ -184,10 +184,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
 
     // MARK: - Remote automation
 
+    private var canWritePower: Bool { !busy && engine?.phase.isHandoffInProgress != true }
+
     func runPower(_ request: PowerAutomationRequest, reply: @escaping AutomationListener.Reply) {
         assert(Thread.isMainThread)
-        guard !busy else {
-            reply(.failure(409, "Another hardware command is running.", action: request.action))
+        guard request.action == .status ? !busy : canWritePower else {
+            reply(.failure(409, "A hardware command or handoff is in progress.", action: request.action))
             return
         }
         busy = true
@@ -196,6 +198,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
             let response = coordinator.perform(request)
             DispatchQueue.main.async {
                 self.busy = false
+                defer { reply(response) }
+                guard request.action != .status else { return }
                 self.lastReportTitle = "Monitor power: \(request.action.rawValue)"
                 var report = HandoffReport()
                 report.steps = response.results.map { result in
@@ -209,12 +213,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
                                                    customNames: self.config?.deviceNames ?? [:])
                     return .init(title: name, status: status, detail: result.message)
                 }
-                if report.steps.isEmpty {
-                    report.steps = [.init(title: "Power", status: .failed, detail: response.message)]
+                if response.httpStatus >= 400 || (!response.ok && !report.failed) {
+                    report.steps.append(.init(title: "Power", status: .failed, detail: response.message))
                 }
                 self.lastReport = report
                 self.refreshUI()
-                reply(response)
             }
         }
     }
@@ -1032,7 +1035,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUs
             let row = NSMenuItem(title: title, action: #selector(manualPower(_:)), keyEquivalent: "")
             row.representedObject = action
             row.target = self
-            row.isEnabled = !busy
+            row.isEnabled = canWritePower
             powerMenu.addItem(row)
         }
         power.submenu = powerMenu

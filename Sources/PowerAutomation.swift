@@ -74,15 +74,30 @@ struct PowerAutomationCoordinator {
             return .failure(503, "Cannot read display inventory or automation history.", action: action)
         }
         let targets = Dictionary(grouping: displays, by: \.id)
-        let missing = history.lastOff.filter { prior in !displays.contains { $0.id == prior.id } }
+        let event = request.cycle.map { action.rawValue + ":" + $0 }
+        if let previous = history.events.first(where: { $0.key == event }) {
+            // Replay the original targets, not the set of monitors connected at retry time.
+            let results = previous.outcomes.sorted { $0.key < $1.key }.map { id, prior -> PowerMonitorResult in
+                let matches = targets[id] ?? []
+                let current = matches.count == 1 ? try? hardware.readDisplayPower(deviceID: id) : nil
+                let name = matches.first?.name ?? history.lastOff.first { $0.id == id }?.name ?? "Display"
+                if prior != .confirmed {
+                    return .init(deviceID: id, name: name, outcome: prior, state: current,
+                                 message: "Earlier result not confirmed. No retry sent.")
+                }
+                let readable = current != nil && current != .unknown
+                return .init(deviceID: id, name: name, outcome: readable ? .skipped : .unverified, state: current,
+                             message: readable ? "Already handled. Power left unchanged." : "Current power unknown. No retry sent.")
+            }
+            let ok = !results.isEmpty && results.allSatisfy { $0.outcome == .skipped }
+            return .init(ok: ok, action: action, message: "Duplicate event. No command sent.", results: results)
+        }
+        let missing = history.lastOff.filter { targets[$0.id] == nil }
         guard !displays.isEmpty || !missing.isEmpty else {
             return .failure(503, "No writable external displays detected.", action: action)
         }
-        let event = request.cycle.map { action.rawValue + ":" + $0 }
-        let previous = history.events.first { $0.key == event }
-        let duplicate = previous != nil
         let unique = displays.filter { targets[$0.id]?.count == 1 }
-        if let event, !duplicate {
+        if let event {
             // Reserve before writing. A timeout or crash must not let a retry undo a manual wake.
             history.events = Array(history.events.suffix(255)) + [Event(key: event)]
             if action == .off { history.lastOff = missing + unique }
@@ -99,15 +114,10 @@ struct PowerAutomationCoordinator {
             }
             guard targets[display.id]?.count == 1 else { return result(.failed, nil, "Ambiguous display serial.") }
             do {
-                if duplicate || action == .status {
+                if action == .status {
                     let current = try hardware.readDisplayPower(deviceID: display.id)
                     guard current != .unknown else { return result(.unverified, current, "Unknown power mode.") }
-                    guard let previous else { return result(.confirmed, current, current.rawValue) }
-                    let prior = previous.outcomes[display.id] ?? .unverified
-                    if prior != .confirmed {
-                        return result(prior, current, "Earlier result not confirmed. No retry sent.")
-                    }
-                    return result(.skipped, current, "Already handled. Power left unchanged.")
+                    return result(.confirmed, current, current.rawValue)
                 }
                 let target: DisplayPowerTarget = action == .on ? .on : .off
                 try hardware.setDisplayPower(deviceID: display.id, target: target)
@@ -124,7 +134,7 @@ struct PowerAutomationCoordinator {
             .init(deviceID: $0.id, name: $0.name, outcome: .failed, state: nil,
                   message: "Display no longer reachable. Use its power button.")
         }
-        if !duplicate, event != nil || (action == .on && !history.lastOff.isEmpty) {
+        if event != nil || (action == .on && !history.lastOff.isEmpty) {
             if event != nil {
                 for result in results {
                     history.events[history.events.count - 1].outcomes[result.deviceID] = result.outcome
@@ -135,10 +145,13 @@ struct PowerAutomationCoordinator {
                 history.lastOff.removeAll { awake.contains($0.id) }
             }
             do { try JSONEncoder().encode(history).write(to: stateURL, options: .atomic) }
-            catch { return .init(ok: false, action: action, message: "Could not save event outcomes.", results: results) }
+            catch {
+                return .init(ok: false, action: action, message: "Could not save event outcomes.",
+                             results: results, httpStatus: 500)
+            }
         }
-        let ok = results.allSatisfy { $0.outcome == .confirmed || $0.outcome == .skipped }
-        let message = duplicate ? "Duplicate event. No command sent." : (ok ? "Confirmed." : "Check individual displays.")
+        let ok = results.allSatisfy { $0.outcome == .confirmed }
+        let message = ok ? "Confirmed." : "Check individual displays."
         return PowerAutomationResponse(ok: ok, action: action, message: message, results: results)
     }
 }

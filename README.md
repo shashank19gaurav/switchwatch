@@ -108,7 +108,7 @@ Use **Run Immediately** if available. Use `POST` with a JSON request body at the
 
 Each event acts once. If you turn a screen back on, the same event cannot turn it off again. A new departure or bedtime event can. SwitchWatch does not enforce a schedule in the background. It remembers the last 256 action and cycle pairs across relaunches, including attempts with no readback. Use a fresh ID for an intentional new command. `cycle` is required for off and optional for on. Use 1 to 128 printable ASCII characters without spaces.
 
-Check `ok` and `results` even for HTTP 200. `sent-unverified` means the display stopped responding after an off write. `unverified` means SwitchWatch could not confirm the result. `skipped-duplicate` leaves power unchanged. A busy Mac app returns `409` rather than queuing a command. A sleeping Mac cannot answer.
+Check `ok` and `results` even for HTTP 200. `sent-unverified` means the display stopped responding after an off write. `unverified` means SwitchWatch could not confirm the result. `skipped-duplicate` leaves power unchanged. A busy app returns `409` instead of queuing a command. While a handoff awaits departure confirmation, you can check status but cannot change power. A `500` response means the app could not save the results after the attempt. Check status before starting a new event. A sleeping Mac cannot answer.
 
 Quitting SwitchWatch stops its foreground Serve process. The next launch tries to start it again if you opted in. Choose **Stop Serve** to disable remote access and cancel that preference. To revoke a copied token, stop Serve, select **Regenerate Token**, and update the Shortcuts before restarting Serve.
 
